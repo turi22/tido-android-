@@ -11,12 +11,29 @@ android {
         applicationId = "id.thuhri.tido"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2-media3"
+        versionCode = 3
+        versionName = "0.3-release"
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("TIDO_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("TIDO_KEY_PASS") ?: "tido"
+                keyAlias = "tido"
+                keyPassword = System.getenv("TIDO_KEY_PASS") ?: "tido"
+            }
+        }
     }
 
     buildTypes {
-        debug {
+        
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
+        }
+debug {
             isMinifyEnabled = false
         }
     }
