@@ -74,6 +74,30 @@ class PlaybackService : MediaSessionService() {
     private var openedSessionId: Int = 0
     private var lastMpdPath: String? = null
     private var endedWakeLock: PowerManager.WakeLock? = null
+    private var networkRetryCount: Int = 0
+    private var pendingRetryPosMs: Long = 0L
+    private var pendingRetryTrackId: String = ""
+    private val networkRetryBackoffMs = longArrayOf(1_500L, 3_000L, 6_000L, 10_000L)
+    private val networkRetryRunnable = Runnable {
+        if (
+            !hasSource ||
+            !exoPlayer.playWhenReady ||
+            exoPlayer.mediaItemCount == 0 ||
+            exoPlayer.playbackState != Player.STATE_IDLE ||
+            exoPlayer.playerError == null ||
+            activeTrackId != pendingRetryTrackId
+        ) {
+            return@Runnable
+        }
+        acquireEndedWakeLock()
+        try {
+            if (pendingRetryPosMs > 0L) {
+                exoPlayer.seekTo(pendingRetryPosMs)
+            }
+            exoPlayer.prepare()
+            exoPlayer.play()
+        } catch (_: Exception) {}
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val progressRunnable = object : Runnable {
@@ -163,6 +187,8 @@ class PlaybackService : MediaSessionService() {
                 isPlayingState = isPlaying
                 syncMetrics()
                 if (isPlaying) {
+                    networkRetryCount = 0
+                    mainHandler.removeCallbacks(networkRetryRunnable)
                     releaseEndedWakeLock()
                     keepAliveUntilMs = 0L
                     val sid = exoPlayer.audioSessionId
@@ -176,6 +202,8 @@ class PlaybackService : MediaSessionService() {
                 } else {
                     mainHandler.removeCallbacks(progressRunnable)
                     if (!exoPlayer.playWhenReady && exoPlayer.playbackState != Player.STATE_ENDED) {
+                        networkRetryCount = 0
+                        mainHandler.removeCallbacks(networkRetryRunnable)
                         keepAliveUntilMs = 0L
                         releaseEndedWakeLock()
                     }
@@ -186,6 +214,32 @@ class PlaybackService : MediaSessionService() {
             override fun onPlayerError(error: PlaybackException) {
                 isPlayingState = false
                 mainHandler.removeCallbacks(progressRunnable)
+                if (pendingRetryTrackId.isNotEmpty() && pendingRetryTrackId != activeTrackId) {
+                    networkRetryCount = 0
+                }
+                val isRetryableNetwork =
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                if (
+                    isRetryableNetwork &&
+                    hasSource &&
+                    exoPlayer.playWhenReady &&
+                    exoPlayer.mediaItemCount > 0 &&
+                    networkRetryCount < networkRetryBackoffMs.size
+                ) {
+                    pendingRetryPosMs = exoPlayer.currentPosition.takeIf { it > 0L } ?: positionMs.coerceAtLeast(0L)
+                    pendingRetryTrackId = activeTrackId
+                    val delayMs = networkRetryBackoffMs[networkRetryCount]
+                    networkRetryCount += 1
+                    acquireEndedWakeLock()
+                    mainHandler.removeCallbacks(networkRetryRunnable)
+                    mainHandler.postDelayed(networkRetryRunnable, delayMs)
+                    emitEvent("waiting", buildStatePayload())
+                    return
+                }
+                networkRetryCount = 0
+                mainHandler.removeCallbacks(networkRetryRunnable)
                 val payload = JSONObject()
                     .put("code", error.errorCode)
                     .put("codeName", error.errorCodeName)
@@ -438,6 +492,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun releaseEndedWakeLock() {
         try {
+            mainHandler.removeCallbacks(networkRetryRunnable)
             if (endedWakeLock?.isHeld == true) endedWakeLock?.release()
         } catch (_: Exception) {}
     }
