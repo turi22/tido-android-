@@ -1,0 +1,415 @@
+package id.thuhri.tido
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.media.audiofx.AudioEffect
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.webkit.CookieManager
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import org.json.JSONObject
+import java.io.File
+
+@OptIn(UnstableApi::class)
+class PlaybackService : MediaSessionService() {
+
+    companion object {
+        const val CMD_PLAY_URL = "id.thuhri.tido.PLAY_URL"
+        const val CMD_PLAY_DASH = "id.thuhri.tido.PLAY_DASH"
+        const val CMD_STOP = "id.thuhri.tido.STOP"
+
+        @Volatile var isPlayingState: Boolean = false
+        @Volatile var positionMs: Long = 0L
+        @Volatile var durationMs: Long = 0L
+        @Volatile var activeTrackId: String = ""
+        @Volatile var hasSource: Boolean = false
+        @Volatile var audioSessionId: Int = 0
+        @Volatile var eventListener: ((String, String) -> Unit)? = null
+    }
+
+    private lateinit var exoPlayer: ExoPlayer
+    private lateinit var dataSourceFactory: DefaultDataSource.Factory
+    private var mediaSession: MediaSession? = null
+    private var openedSessionId: Int = 0
+    private var lastMpdPath: String? = null
+    private var endedWakeLock: PowerManager.WakeLock? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val progressRunnable = object : Runnable {
+        override fun run() {
+            if (::exoPlayer.isInitialized && exoPlayer.isPlaying) {
+                syncMetrics()
+                emitEvent("timeupdate", buildStatePayload())
+                mainHandler.postDelayed(this, 500L)
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(15_000)
+
+        val resolvingHttpFactory = ResolvingDataSource.Factory(httpFactory) { dataSpec ->
+            val urlStr = dataSpec.uri.toString()
+            if (urlStr.startsWith("http://") || urlStr.startsWith("https://")) {
+                val cookie = try {
+                    CookieManager.getInstance().getCookie(urlStr)
+                } catch (_: Exception) {
+                    null
+                }
+                if (!cookie.isNullOrEmpty()) {
+                    val headers = dataSpec.httpRequestHeaders + ("Cookie" to cookie)
+                    return@Factory dataSpec.buildUpon().setHttpRequestHeaders(headers).build()
+                }
+            }
+            dataSpec
+        }
+
+        dataSourceFactory = DefaultDataSource.Factory(this, resolvingHttpFactory)
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .setUsage(C.USAGE_MEDIA)
+            .build()
+
+        exoPlayer = ExoPlayer.Builder(this)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build()
+
+        exoPlayer.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioSessionIdChanged(
+                eventTime: AnalyticsListener.EventTime,
+                audioSessionId: Int
+            ) {
+                if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId > 0) {
+                    Companion.audioSessionId = audioSessionId
+                    openAudioEffectSession(audioSessionId)
+                }
+            }
+        })
+
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                syncMetrics()
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> emitEvent("waiting", buildStatePayload())
+                    Player.STATE_READY -> {
+                        emitEvent("loadedmetadata", buildStatePayload())
+                        emitEvent("canplay", buildStatePayload())
+                    }
+                    Player.STATE_ENDED -> {
+                        acquireEndedWakeLock()
+                        isPlayingState = false
+                        mainHandler.removeCallbacks(progressRunnable)
+                        if (durationMs > 0L) positionMs = durationMs
+                        emitEvent("timeupdate", buildStatePayload())
+                        emitEvent("ended", buildStatePayload())
+                    }
+                    Player.STATE_IDLE -> Unit
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                isPlayingState = isPlaying
+                syncMetrics()
+                if (isPlaying) {
+                    val sid = exoPlayer.audioSessionId
+                    if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
+                        Companion.audioSessionId = sid
+                        if (openedSessionId != sid) openAudioEffectSession(sid)
+                    }
+                    emitEvent("play", buildStatePayload())
+                    mainHandler.removeCallbacks(progressRunnable)
+                    mainHandler.post(progressRunnable)
+                } else {
+                    mainHandler.removeCallbacks(progressRunnable)
+                    emitEvent("pause", buildStatePayload())
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isPlayingState = false
+                mainHandler.removeCallbacks(progressRunnable)
+                val payload = JSONObject()
+                    .put("code", error.errorCode)
+                    .put("codeName", error.errorCodeName)
+                    .put("message", error.message ?: "ExoPlayer error")
+                    .toString()
+                emitEvent("error", payload)
+            }
+        })
+
+        val forwardingPlayer = object : ForwardingPlayer(exoPlayer) {
+            override fun getAvailableCommands(): Player.Commands {
+                return super.getAvailableCommands().buildUpon()
+                    .add(Player.COMMAND_SEEK_TO_NEXT)
+                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                    .build()
+            }
+
+            override fun isCommandAvailable(command: Int): Boolean {
+                return when (command) {
+                    Player.COMMAND_SEEK_TO_NEXT,
+                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_PREVIOUS,
+                    Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> true
+                    else -> super.isCommandAvailable(command)
+                }
+            }
+
+            override fun hasNextMediaItem(): Boolean = true
+            override fun hasPreviousMediaItem(): Boolean = true
+
+            override fun seekToNext() {
+                emitEvent("next", buildStatePayload())
+            }
+
+            override fun seekToNextMediaItem() {
+                emitEvent("next", buildStatePayload())
+            }
+
+            override fun seekToPrevious() {
+                emitEvent("prev", buildStatePayload())
+            }
+
+            override fun seekToPreviousMediaItem() {
+                emitEvent("prev", buildStatePayload())
+            }
+        }
+
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val sessionActivity = PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        mediaSession = MediaSession.Builder(this, forwardingPlayer)
+            .setSessionActivity(sessionActivity)
+            .setCallback(object : MediaSession.Callback {
+                override fun onConnect(
+                    session: MediaSession,
+                    controller: MediaSession.ControllerInfo
+                ): MediaSession.ConnectionResult {
+                    val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                        .buildUpon()
+                        .add(SessionCommand(CMD_PLAY_URL, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_PLAY_DASH, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_STOP, Bundle.EMPTY))
+                        .build()
+                    return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                        .setAvailableSessionCommands(commands)
+                        .build()
+                }
+
+                override fun onCustomCommand(
+                    session: MediaSession,
+                    controller: MediaSession.ControllerInfo,
+                    customCommand: SessionCommand,
+                    args: Bundle
+                ): ListenableFuture<SessionResult> {
+                    when (customCommand.customAction) {
+                        CMD_PLAY_URL -> playDirectUrl(args)
+                        CMD_PLAY_DASH -> playDashFile(args)
+                        CMD_STOP -> stopPlayback()
+                    }
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+            })
+            .build()
+    }
+
+    private fun playDirectUrl(args: Bundle) {
+        val url = args.getString("url").orEmpty()
+        if (url.isBlank()) return
+        val metadata = buildMetadata(args)
+        val item = MediaItem.Builder()
+            .setMediaId(args.getString("trackId").orEmpty())
+            .setUri(url)
+            .setMediaMetadata(metadata)
+            .build()
+        val source = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
+        activeTrackId = args.getString("trackId").orEmpty()
+        hasSource = true
+        positionMs = 0L
+        durationMs = 0L
+        exoPlayer.setMediaSource(source)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
+
+    private fun playDashFile(args: Bundle) {
+        val path = args.getString("mpdPath").orEmpty()
+        val file = File(path)
+        if (path.isBlank() || !file.exists()) {
+            val payload = JSONObject()
+                .put("code", -1)
+                .put("codeName", "MPD_MISSING")
+                .put("message", "File manifest DASH tidak ditemukan")
+                .toString()
+            emitEvent("error", payload)
+            return
+        }
+
+        val metadata = buildMetadata(args)
+        val item = MediaItem.Builder()
+            .setMediaId(args.getString("trackId").orEmpty())
+            .setUri(Uri.fromFile(file))
+            .setMimeType(MimeTypes.APPLICATION_MPD)
+            .setMediaMetadata(metadata)
+            .build()
+        val source = DashMediaSource.Factory(dataSourceFactory).createMediaSource(item)
+        activeTrackId = args.getString("trackId").orEmpty()
+        hasSource = true
+        positionMs = 0L
+        durationMs = 0L
+        exoPlayer.setMediaSource(source)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+
+        val oldPath = lastMpdPath
+        lastMpdPath = path
+        if (oldPath != null && oldPath != path) {
+            mainHandler.postDelayed({
+                try { File(oldPath).delete() } catch (_: Exception) {}
+            }, 3000L)
+        }
+    }
+
+    private fun stopPlayback() {
+        mainHandler.removeCallbacks(progressRunnable)
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        hasSource = false
+        isPlayingState = false
+        positionMs = 0L
+        durationMs = 0L
+        activeTrackId = ""
+    }
+
+    private fun buildMetadata(args: Bundle): MediaMetadata {
+        val builder = MediaMetadata.Builder()
+            .setTitle(args.getString("title").orEmpty())
+            .setArtist(args.getString("artist").orEmpty())
+        val cover = args.getString("cover").orEmpty()
+        if (cover.startsWith("http://") || cover.startsWith("https://")) {
+            builder.setArtworkUri(Uri.parse(cover))
+        }
+        return builder.build()
+    }
+
+    private fun syncMetrics() {
+        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val d = exoPlayer.duration
+        durationMs = if (d == C.TIME_UNSET || d < 0L) 0L else d
+    }
+
+    private fun buildStatePayload(): String {
+        return JSONObject()
+            .put("playing", isPlayingState)
+            .put("positionMs", positionMs)
+            .put("durationMs", durationMs)
+            .put("trackId", activeTrackId)
+            .put("hasSource", hasSource)
+            .put("audioSessionId", audioSessionId)
+            .toString()
+    }
+
+    private fun openAudioEffectSession(sessionId: Int) {
+        if (openedSessionId != 0 && openedSessionId != sessionId) {
+            closeAudioEffectSession(openedSessionId)
+        }
+        val intent = Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
+            putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
+            putExtra(AudioEffect.EXTRA_PACKAGE_NAME, packageName)
+            putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
+        }
+        sendBroadcast(intent)
+        openedSessionId = sessionId
+    }
+
+    private fun closeAudioEffectSession(sessionId: Int) {
+        val intent = Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION).apply {
+            putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
+            putExtra(AudioEffect.EXTRA_PACKAGE_NAME, packageName)
+            putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
+        }
+        sendBroadcast(intent)
+        if (openedSessionId == sessionId) openedSessionId = 0
+    }
+
+    private fun acquireEndedWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (endedWakeLock == null) {
+                endedWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TidoMusic:TrackEnded")
+            }
+            endedWakeLock?.acquire(10_000L)
+        } catch (_: Exception) {}
+    }
+
+    private fun emitEvent(event: String, payloadJson: String) {
+        eventListener?.invoke(event, payloadJson)
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+        return mediaSession
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val player = mediaSession?.player
+        if (player == null || !player.playWhenReady || player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) {
+            stopSelf()
+        }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(progressRunnable)
+        if (openedSessionId != 0) closeAudioEffectSession(openedSessionId)
+        try {
+            if (endedWakeLock?.isHeld == true) endedWakeLock?.release()
+        } catch (_: Exception) {}
+        lastMpdPath?.let { try { File(it).delete() } catch (_: Exception) {} }
+        mediaSession?.release()
+        mediaSession = null
+        exoPlayer.release()
+        super.onDestroy()
+    }
+}
