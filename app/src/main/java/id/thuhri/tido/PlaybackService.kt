@@ -14,7 +14,6 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
-import android.widget.Toast
 import androidx.media3.session.CommandButton
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -441,39 +440,20 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun handleToggleLike() {
-        val mainHandler = Handler(Looper.getMainLooper())
-        val listener = eventListener
+        val listener = eventListener ?: return
         val tid = activeTrackId
-        if (!hasSource && tid.isBlank()) {
-            mainHandler.post {
-                Toast.makeText(applicationContext, "Like notif: belum ada lagu aktif", Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
+        if (!hasSource && tid.isBlank()) return
         isLikedState = !isLikedState
         updateLikeButton()
-        if (listener == null) {
-            mainHandler.post {
-                Toast.makeText(applicationContext, "Like notif: listener app kosong", Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
         val payload = JSONObject()
             .put("trackId", tid)
             .put("liked", isLikedState)
             .toString()
-        val notify = Runnable {
-            Toast.makeText(
-                applicationContext,
-                "Like notif -> ${if (tid.isBlank()) "no-id" else tid}",
-                Toast.LENGTH_SHORT
-            ).show()
-            listener.invoke("toggle_like", payload)
-        }
+        val notify = Runnable { listener.invoke("toggle_like", payload) }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             notify.run()
         } else {
-            mainHandler.post(notify)
+            Handler(Looper.getMainLooper()).post(notify)
         }
     }
 
