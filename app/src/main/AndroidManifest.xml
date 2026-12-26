@@ -12,7 +12,7 @@
 
     <application
         android:allowBackup="false"
-        android:icon="@drawable/ic_tido"
+        android:icon="@mipmap/ic_tido"
         android:label="Tido Music"
         android:supportsRtl="true"
         android:theme="@style/Theme.Tido"
