@@ -30,6 +30,15 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONObject
 import java.io.File
+import android.content.ContentValues
+import android.media.MediaScannerConnection
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
 
@@ -330,6 +339,89 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private class PendingSaveSession(
+        val outputStream: OutputStream,
+        val displayName: String,
+        val mimeType: String,
+        val mediaUri: Uri? = null,
+        val legacyFile: File? = null,
+        var closed: Boolean = false
+    )
+
+    private val pendingSaves = ConcurrentHashMap<String, PendingSaveSession>()
+
+    private fun sanitizeDownloadFileName(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("""[\\/:*?"<>|\x00-\x1F]"""), "_")
+            .trim()
+            .trimEnd('.')
+        if (cleaned.isEmpty()) return "tido_track.flac"
+        val dotIdx = cleaned.lastIndexOf('.')
+        if (dotIdx > 0 && cleaned.length > 180) {
+            val ext = cleaned.substring(dotIdx)
+            val base = cleaned.substring(0, (180 - ext.length).coerceAtLeast(1))
+            return "$base$ext"
+        }
+        return cleaned.take(180)
+    }
+
+    private fun resolveUniqueLegacyFile(dir: File, fileName: String): File {
+        val candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dotIdx = fileName.lastIndexOf('.')
+        val base = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
+        val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
+        var idx = 1
+        while (idx < 10000) {
+            val next = File(dir, "$base ($idx)$ext")
+            if (!next.exists()) return next
+            idx++
+        }
+        return File(dir, "${base}_${System.currentTimeMillis()}$ext")
+    }
+
+    private fun queryMediaDisplayName(uri: Uri, fallback: String): String {
+        return try {
+            contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)?.takeIf { it.isNotBlank() } ?: fallback
+                } else {
+                    fallback
+                }
+            } ?: fallback
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    private fun abortSaveSessionInternal(session: PendingSaveSession) {
+        synchronized(session) {
+            if (!session.closed) {
+                session.closed = true
+                try { session.outputStream.close() } catch (_: Exception) {}
+            }
+        }
+        session.mediaUri?.let { uri ->
+            try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+        }
+        session.legacyFile?.let { file ->
+            try { if (file.exists()) file.delete() } catch (_: Exception) {}
+        }
+    }
+
+    private fun cleanupPendingSaves() {
+        val ids = pendingSaves.keys.toList()
+        for (id in ids) {
+            pendingSaves.remove(id)?.let { abortSaveSessionInternal(it) }
+        }
+    }
+
     private inner class TidoBridge {
 
         @JavascriptInterface
@@ -445,6 +537,183 @@ class MainActivity : AppCompatActivity() {
             withController {
                 it.sendCustomCommand(SessionCommand(PlaybackService.CMD_SET_LIKED, Bundle.EMPTY), args)
             }
+        }
+
+        @JavascriptInterface
+        fun beginSaveDownload(fileName: String, mimeType: String): String {
+            return try {
+                val safeName = sanitizeDownloadFileName(fileName)
+                val safeMime = mimeType.trim().ifEmpty {
+                    if (safeName.endsWith(".m4a", ignoreCase = true)) "audio/mp4" else "audio/flac"
+                }
+
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        mainHandler.post {
+                            ActivityCompat.requestPermissions(
+                                this@MainActivity,
+                                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                                2002
+                            )
+                        }
+                        return JSONObject()
+                            .put("ok", false)
+                            .put("code", "PERMISSION_REQUIRED")
+                            .put("error", "Izinkan akses penyimpanan lalu tekan Download lagi")
+                            .toString()
+                    }
+                }
+
+                val sessionId = UUID.randomUUID().toString()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Audio.Media.DISPLAY_NAME, safeName)
+                        put(MediaStore.Audio.Media.MIME_TYPE, safeMime)
+                        put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/Tido")
+                        put(MediaStore.Audio.Media.IS_PENDING, 1)
+                    }
+                    val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    val uri = contentResolver.insert(collection, values)
+                        ?: return JSONObject()
+                            .put("ok", false)
+                            .put("code", "INSERT_FAILED")
+                            .put("error", "Gagal membuat file di Music/Tido")
+                            .toString()
+                    val out = contentResolver.openOutputStream(uri, "w")
+                    if (out == null) {
+                        try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                        return JSONObject()
+                            .put("ok", false)
+                            .put("code", "STREAM_NULL")
+                            .put("error", "Gagal membuka aliran tulis file")
+                            .toString()
+                    }
+                    pendingSaves[sessionId] = PendingSaveSession(
+                        outputStream = out,
+                        displayName = safeName,
+                        mimeType = safeMime,
+                        mediaUri = uri
+                    )
+                    JSONObject()
+                        .put("ok", true)
+                        .put("id", sessionId)
+                        .put("name", safeName)
+                        .put("path", "Music/Tido/$safeName")
+                        .toString()
+                } else {
+                    @Suppress("DEPRECATION")
+                    val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+                    val tidoDir = File(musicDir, "Tido")
+                    if (!tidoDir.exists() && !tidoDir.mkdirs()) {
+                        return JSONObject()
+                            .put("ok", false)
+                            .put("code", "MKDIR_FAILED")
+                            .put("error", "Gagal membuat folder Music/Tido")
+                            .toString()
+                    }
+                    val target = resolveUniqueLegacyFile(tidoDir, safeName)
+                    val out = FileOutputStream(target)
+                    pendingSaves[sessionId] = PendingSaveSession(
+                        outputStream = out,
+                        displayName = target.name,
+                        mimeType = safeMime,
+                        legacyFile = target
+                    )
+                    JSONObject()
+                        .put("ok", true)
+                        .put("id", sessionId)
+                        .put("name", target.name)
+                        .put("path", "Music/Tido/${target.name}")
+                        .toString()
+                }
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("code", "EXCEPTION")
+                    .put("error", e.message ?: e.javaClass.simpleName)
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun writeSaveChunk(sessionId: String, base64Data: String): Boolean {
+            val session = pendingSaves[sessionId] ?: return false
+            return try {
+                val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+                synchronized(session) {
+                    if (session.closed) return false
+                    session.outputStream.write(bytes)
+                }
+                true
+            } catch (_: Exception) {
+                pendingSaves.remove(sessionId)?.let { abortSaveSessionInternal(it) }
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun finishSaveDownload(sessionId: String): String {
+            val session = pendingSaves.remove(sessionId)
+                ?: return JSONObject()
+                    .put("ok", false)
+                    .put("error", "Sesi penyimpanan tidak ditemukan")
+                    .toString()
+            return try {
+                synchronized(session) {
+                    if (session.closed) {
+                        return JSONObject()
+                            .put("ok", false)
+                            .put("error", "Aliran file sudah tertutup")
+                            .toString()
+                    }
+                    session.closed = true
+                    session.outputStream.flush()
+                    session.outputStream.close()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val uri = session.mediaUri
+                        ?: return JSONObject().put("ok", false).put("error", "URI kosong").toString()
+                    val values = ContentValues().apply {
+                        put(MediaStore.Audio.Media.IS_PENDING, 0)
+                    }
+                    contentResolver.update(uri, values, null, null)
+                    val finalName = queryMediaDisplayName(uri, session.displayName)
+                    JSONObject()
+                        .put("ok", true)
+                        .put("name", finalName)
+                        .put("path", "Music/Tido/$finalName")
+                        .toString()
+                } else {
+                    val file = session.legacyFile
+                        ?: return JSONObject().put("ok", false).put("error", "File kosong").toString()
+                    MediaScannerConnection.scanFile(
+                        this@MainActivity,
+                        arrayOf(file.absolutePath),
+                        arrayOf(session.mimeType),
+                        null
+                    )
+                    JSONObject()
+                        .put("ok", true)
+                        .put("name", file.name)
+                        .put("path", "Music/Tido/${file.name}")
+                        .toString()
+                }
+            } catch (e: Exception) {
+                abortSaveSessionInternal(session)
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", e.message ?: e.javaClass.simpleName)
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun abortSaveDownload(sessionId: String) {
+            pendingSaves.remove(sessionId)?.let { abortSaveSessionInternal(it) }
         }
 
         @JavascriptInterface
