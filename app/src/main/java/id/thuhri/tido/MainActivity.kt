@@ -21,6 +21,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -53,6 +54,17 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile private var isOnLoginPage: Boolean = false
     @Volatile private var pendingLogin: PendingLogin? = null
+
+    private val ytImportLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val resultUrl = result.data?.getStringExtra(YtImportActivity.EXTRA_RESULT_URL)
+            if (!resultUrl.isNullOrBlank() && ::webView.isInitialized) {
+                webView.post { webView.loadUrl(resultUrl) }
+            }
+        }
+    }
 
     companion object {
         private const val START_URL = "https://tidal.thuhri.my.id"
@@ -726,6 +738,25 @@ class MainActivity : AppCompatActivity() {
                 .put("hasSource", PlaybackService.hasSource)
                 .put("audioSessionId", PlaybackService.audioSessionId)
                 .toString()
+        }
+
+        @JavascriptInterface
+        fun openYtImporter(mode: String, scriptJs: String, startUrl: String) {
+            runOnUiThread {
+                val safeMode = if (mode == "like") "like" else "choose"
+                val safeScript = scriptJs.removePrefix("javascript:")
+                if (safeScript.isBlank()) {
+                    Toast.makeText(this@MainActivity, "Script impor kosong.", Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                val intent = Intent(this@MainActivity, YtImportActivity::class.java).apply {
+                    putExtra(YtImportActivity.EXTRA_MODE, safeMode)
+                    putExtra(YtImportActivity.EXTRA_SCRIPT_JS, safeScript)
+                    putExtra(YtImportActivity.EXTRA_START_URL, startUrl)
+                    putExtra(YtImportActivity.EXTRA_ORIGIN, START_URL)
+                }
+                ytImportLauncher.launch(intent)
+            }
         }
     }
 
