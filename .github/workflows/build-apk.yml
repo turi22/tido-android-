@@ -44,6 +44,7 @@ jobs:
         run: |
           ls -la "${RUNNER_TEMP}/tido-release.jks"
           keytool -list -keystore "${RUNNER_TEMP}/tido-release.jks" -storepass "$TIDO_KEY_PASS" | head -n 5
+          keytool -list -v -keystore "${RUNNER_TEMP}/tido-release.jks" -alias tido -storepass "$TIDO_KEY_PASS" | grep -E "Alias name|Entry type|SHA256" | head -n 6
 
       - name: Build Release APK
         run: gradle assembleRelease --no-daemon
