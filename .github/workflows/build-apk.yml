@@ -40,6 +40,11 @@ jobs:
           echo "TIDO_KEYSTORE_PATH=${RUNNER_TEMP}/tido-release.jks" >> "$GITHUB_ENV"
           echo "TIDO_KEY_PASS=gantimotorbeat" >> "$GITHUB_ENV"
 
+      - name: Cek keystore hasil decode
+        run: |
+          ls -la "${RUNNER_TEMP}/tido-release.jks"
+          keytool -list -keystore "${RUNNER_TEMP}/tido-release.jks" -storepass "$TIDO_KEY_PASS" | head -n 5
+
       - name: Build Release APK
         run: gradle assembleRelease --no-daemon
 
