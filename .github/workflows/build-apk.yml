@@ -38,7 +38,7 @@ jobs:
         run: |
           echo "$KEYSTORE_BASE64" | tr -d '\r\n[:space:]' | base64 -d > "${RUNNER_TEMP}/tido-release.jks"
           echo "TIDO_KEYSTORE_PATH=${RUNNER_TEMP}/tido-release.jks" >> "$GITHUB_ENV"
-          echo "TIDO_KEY_PASS=tido" >> "$GITHUB_ENV"
+          echo "TIDO_KEY_PASS=gantimotorbeat" >> "$GITHUB_ENV"
 
       - name: Build Release APK
         run: gradle assembleRelease --no-daemon
