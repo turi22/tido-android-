@@ -92,6 +92,7 @@ class PlaybackService : MediaSessionService() {
         acquireEndedWakeLock()
         try {
             if (pendingRetryPosMs > 0L) {
+                DebugLog.i(this@PlaybackService, "RETRY", "exec tid=$activeTrackId seek=$pendingRetryPosMs try=$networkRetryCount")
                 exoPlayer.seekTo(pendingRetryPosMs)
             }
             exoPlayer.prepare()
@@ -172,14 +173,17 @@ class PlaybackService : MediaSessionService() {
                 syncMetrics()
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
+                        DebugLog.i(this@PlaybackService, "EXO", "BUFFERING tid=$activeTrackId pos=$positionMs pwr=${exoPlayer.playWhenReady}")
                         if (exoPlayer.playWhenReady) extendKeepAlive(30_000L)
                         emitEvent("waiting", buildStatePayload())
                     }
                     Player.STATE_READY -> {
+                        DebugLog.i(this@PlaybackService, "EXO", "READY tid=$activeTrackId pos=$positionMs dur=$durationMs pwr=${exoPlayer.playWhenReady}")
                         emitEvent("loadedmetadata", buildStatePayload())
                         emitEvent("canplay", buildStatePayload())
                     }
                     Player.STATE_ENDED -> {
+                        DebugLog.i(this@PlaybackService, "EXO", "ENDED tid=$activeTrackId pos=$positionMs dur=$durationMs")
                         acquireEndedWakeLock()
                         isPlayingState = false
                         mainHandler.removeCallbacks(progressRunnable)
@@ -192,6 +196,7 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                DebugLog.i(this@PlaybackService, "EXO", "isPlaying=$isPlaying tid=$activeTrackId pos=${exoPlayer.currentPosition} state=${exoPlayer.playbackState} pwr=${exoPlayer.playWhenReady}")
                 isPlayingState = isPlaying
                 syncMetrics()
                 if (isPlaying) {
@@ -220,6 +225,7 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                DebugLog.i(this@PlaybackService, "ERR", "code=${error.errorCodeName} msg=${error.message} tid=$activeTrackId pos=${exoPlayer.currentPosition} retry=$networkRetryCount")
                 isPlayingState = false
                 mainHandler.removeCallbacks(progressRunnable)
                 if (pendingRetryTrackId.isNotEmpty() && pendingRetryTrackId != activeTrackId) {
@@ -428,6 +434,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun stopPlayback() {
+        DebugLog.i(this, "SVC", "stopPlayback tid=$activeTrackId pos=$positionMs")
         resetRetryState()
         mainHandler.removeCallbacks(progressRunnable)
         exoPlayer.stop()

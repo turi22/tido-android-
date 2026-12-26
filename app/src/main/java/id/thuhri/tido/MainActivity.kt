@@ -181,6 +181,7 @@ class MainActivity : AppCompatActivity() {
                     detail: android.webkit.RenderProcessGoneDetail?
                 ): Boolean {
                     if (::webView.isInitialized && view === this@MainActivity.webView) {
+                        DebugLog.i(this@MainActivity, "WV", "onRenderProcessGone didCrash=${detail?.didCrash()}")
                         webViewDestroyed = true
                         try {
                             (view?.parent as? android.view.ViewGroup)?.removeView(view)
@@ -792,6 +793,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun logDebug(msg: String) {
+            DebugLog.i(this@MainActivity, "JS", msg.take(300))
+        }
+
+        @JavascriptInterface
+        fun getDebugLog(): String {
+            return DebugLog.read(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun clearDebugLog() {
+            DebugLog.clear(this@MainActivity)
+        }
+
+        @JavascriptInterface
         fun getStateJson(): String {
             return JSONObject()
                 .put("playing", PlaybackService.isPlayingState)
@@ -824,11 +840,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        DebugLog.i(this, "ACT", "onPause playing=${PlaybackService.isPlayingState} tid=${PlaybackService.activeTrackId}")
         flushCookies()
         super.onPause()
     }
 
     override fun onStop() {
+        DebugLog.i(this, "ACT", "onStop playing=${PlaybackService.isPlayingState} tid=${PlaybackService.activeTrackId}")
         flushCookies()
         super.onStop()
     }
