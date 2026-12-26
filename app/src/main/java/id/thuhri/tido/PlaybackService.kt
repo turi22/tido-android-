@@ -85,7 +85,7 @@ class PlaybackService : MediaSessionService() {
             exoPlayer.mediaItemCount == 0 ||
             exoPlayer.playbackState != Player.STATE_IDLE ||
             exoPlayer.playerError == null ||
-            activeTrackId != pendingRetryTrackId
+            pendingRetryTrackId.isEmpty() || activeTrackId != pendingRetryTrackId
         ) {
             return@Runnable
         }
@@ -98,6 +98,14 @@ class PlaybackService : MediaSessionService() {
             exoPlayer.play()
         } catch (_: Exception) {}
     }
+
+    private fun resetRetryState() {
+        mainHandler.removeCallbacks(networkRetryRunnable)
+        networkRetryCount = 0
+        pendingRetryPosMs = 0L
+        pendingRetryTrackId = ""
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val progressRunnable = object : Runnable {
@@ -368,9 +376,11 @@ class PlaybackService : MediaSessionService() {
             .setMediaMetadata(metadata)
             .build()
         val source = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
+        resetRetryState()
         activeTrackId = args.getString("trackId").orEmpty()
         hasSource = true
         positionMs = 0L
+        durationMs = 0L
         durationMs = 0L
         exoPlayer.setMediaSource(source)
         exoPlayer.prepare()
@@ -398,9 +408,11 @@ class PlaybackService : MediaSessionService() {
             .setMediaMetadata(metadata)
             .build()
         val source = DashMediaSource.Factory(dataSourceFactory).createMediaSource(item)
+        resetRetryState()
         activeTrackId = args.getString("trackId").orEmpty()
         hasSource = true
         positionMs = 0L
+        durationMs = 0L
         durationMs = 0L
         exoPlayer.setMediaSource(source)
         exoPlayer.prepare()
@@ -416,6 +428,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun stopPlayback() {
+        resetRetryState()
         mainHandler.removeCallbacks(progressRunnable)
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
