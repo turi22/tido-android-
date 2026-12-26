@@ -56,6 +56,16 @@ class PlaybackService : MediaSessionService() {
         @Volatile var hasSource: Boolean = false
         @Volatile var audioSessionId: Int = 0
         @Volatile var eventListener: ((String, String) -> Unit)? = null
+        @Volatile var keepAliveUntilMs: Long = 0L
+
+        fun extendKeepAlive(durationMs: Long = 30_000L) {
+            val until = android.os.SystemClock.elapsedRealtime() + durationMs
+            if (until > keepAliveUntilMs) keepAliveUntilMs = until
+        }
+
+        fun shouldKeepWebViewAlive(): Boolean {
+            return isPlayingState || android.os.SystemClock.elapsedRealtime() < keepAliveUntilMs
+        }
     }
 
     private lateinit var exoPlayer: ExoPlayer
@@ -129,7 +139,10 @@ class PlaybackService : MediaSessionService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 syncMetrics()
                 when (playbackState) {
-                    Player.STATE_BUFFERING -> emitEvent("waiting", buildStatePayload())
+                    Player.STATE_BUFFERING -> {
+                        if (exoPlayer.playWhenReady) extendKeepAlive(30_000L)
+                        emitEvent("waiting", buildStatePayload())
+                    }
                     Player.STATE_READY -> {
                         emitEvent("loadedmetadata", buildStatePayload())
                         emitEvent("canplay", buildStatePayload())
@@ -150,6 +163,8 @@ class PlaybackService : MediaSessionService() {
                 isPlayingState = isPlaying
                 syncMetrics()
                 if (isPlaying) {
+                    releaseEndedWakeLock()
+                    keepAliveUntilMs = 0L
                     val sid = exoPlayer.audioSessionId
                     if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
                         Companion.audioSessionId = sid
@@ -160,6 +175,10 @@ class PlaybackService : MediaSessionService() {
                     mainHandler.post(progressRunnable)
                 } else {
                     mainHandler.removeCallbacks(progressRunnable)
+                    if (!exoPlayer.playWhenReady && exoPlayer.playbackState != Player.STATE_ENDED) {
+                        keepAliveUntilMs = 0L
+                        releaseEndedWakeLock()
+                    }
                     emitEvent("pause", buildStatePayload())
                 }
             }
@@ -406,15 +425,27 @@ class PlaybackService : MediaSessionService() {
 
     private fun acquireEndedWakeLock() {
         try {
+            extendKeepAlive(30_000L)
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             if (endedWakeLock == null) {
-                endedWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TidoMusic:TrackEnded")
+                endedWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TidoMusic:TrackEnded").apply {
+                    setReferenceCounted(false)
+                }
             }
-            endedWakeLock?.acquire(10_000L)
+            endedWakeLock?.acquire(30_000L)
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseEndedWakeLock() {
+        try {
+            if (endedWakeLock?.isHeld == true) endedWakeLock?.release()
         } catch (_: Exception) {}
     }
 
     private fun emitEvent(event: String, payloadJson: String) {
+        if (event == "ended" || event == "next" || event == "prev" || event == "previous" || event == "error") {
+            acquireEndedWakeLock()
+        }
         eventListener?.invoke(event, payloadJson)
     }
 

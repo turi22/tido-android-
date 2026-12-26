@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private val pendingActions = mutableListOf<(MediaController) -> Unit>()
 
     @Volatile private var isOnLoginPage: Boolean = false
+    private var webViewDestroyed: Boolean = false
     @Volatile private var pendingLogin: PendingLogin? = null
 
     private val ytImportLauncher = registerForActivityResult(
@@ -84,6 +85,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private var lastRendererRecreateMs: Long = 0L
         private const val START_URL = "https://tidal.thuhri.my.id"
         private const val ALLOWED_HOST = "tidal.thuhri.my.id"
     }
@@ -109,8 +111,24 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        webView = WebView(this).apply {
+        webView = object : WebView(this) {
+            override fun onWindowVisibilityChanged(visibility: Int) {
+                if (
+                    visibility != android.view.View.VISIBLE &&
+                    !this@MainActivity.isFinishing &&
+                    !this@MainActivity.isDestroyed &&
+                    PlaybackService.shouldKeepWebViewAlive()
+                ) {
+                    super.onWindowVisibilityChanged(android.view.View.VISIBLE)
+                    return
+                }
+                super.onWindowVisibilityChanged(visibility)
+            }
+        }.apply {
             setBackgroundColor(Color.parseColor("#0D0F14"))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -156,6 +174,34 @@ class MainActivity : AppCompatActivity() {
                     }
                     flushCookies()
                     inspectPageAndHandleAuth(view)
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: android.webkit.RenderProcessGoneDetail?
+                ): Boolean {
+                    if (::webView.isInitialized && view === this@MainActivity.webView) {
+                        webViewDestroyed = true
+                        try {
+                            (view?.parent as? android.view.ViewGroup)?.removeView(view)
+                            view?.destroy()
+                        } catch (_: Exception) {}
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (!this@MainActivity.isFinishing && !this@MainActivity.isDestroyed) {
+                            if (now - lastRendererRecreateMs > 15_000L) {
+                                lastRendererRecreateMs = now
+                                this@MainActivity.recreate()
+                            } else {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Renderer WebView dimatikan sistem.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                        return true
+                    }
+                    return false
                 }
             }
         }
@@ -789,7 +835,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        if (!webViewDestroyed) webView.saveState(outState)
     }
 
     override fun onDestroy() {
@@ -797,7 +843,10 @@ class MainActivity : AppCompatActivity() {
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         mediaController = null
-        webView.destroy()
+        if (!webViewDestroyed) {
+            webViewDestroyed = true
+            webView.destroy()
+        }
         super.onDestroy()
     }
 }
