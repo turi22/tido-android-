@@ -61,7 +61,24 @@ class MainActivity : AppCompatActivity() {
         if (result.resultCode == RESULT_OK) {
             val resultUrl = result.data?.getStringExtra(YtImportActivity.EXTRA_RESULT_URL)
             if (!resultUrl.isNullOrBlank() && ::webView.isInitialized) {
-                webView.post { webView.loadUrl(resultUrl) }
+                val token = try {
+                    Uri.parse(resultUrl).getQueryParameter("yt_import")?.trim().orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                webView.post {
+                    if (token.isNotEmpty()) {
+                        val safeTok = JSONObject.quote(token)
+                        val js = "(function(){if(typeof window.openYtImportToken==='function'){window.openYtImportToken(" + safeTok + ");return 'ok';}return 'missing';})()"
+                        webView.evaluateJavascript(js) { res ->
+                            if (res != "\"ok\"") {
+                                webView.loadUrl(resultUrl)
+                            }
+                        }
+                    } else {
+                        webView.loadUrl(resultUrl)
+                    }
+                }
             }
         }
     }

@@ -11,8 +11,8 @@ android {
         applicationId = "id.thuhri.tido"
         minSdk = 24
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.5-release"
+        versionCode = 6
+        versionName = "0.6-release"
     }
 
     signingConfigs {
