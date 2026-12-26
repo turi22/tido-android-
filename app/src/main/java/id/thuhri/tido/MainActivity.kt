@@ -5,17 +5,21 @@ import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -29,11 +33,17 @@ import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
+    private data class PendingLogin(val username: String, val password: String, val remember: Boolean)
+
     private lateinit var webView: WebView
+    private lateinit var credentialStore: CredentialStore
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingActions = mutableListOf<(MediaController) -> Unit>()
+
+    @Volatile private var isOnLoginPage: Boolean = false
+    @Volatile private var pendingLogin: PendingLogin? = null
 
     companion object {
         private const val START_URL = "https://tidal.thuhri.my.id"
@@ -43,6 +53,11 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        credentialStore = CredentialStore(this)
+        try {
+            CookieManager.getInstance().setAcceptCookie(true)
+        } catch (_: Exception) {}
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -87,6 +102,23 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                 }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (!isAllowedUrl(url)) {
+                        isOnLoginPage = false
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (view == null || !isAllowedUrl(url)) {
+                        isOnLoginPage = false
+                        return
+                    }
+                    flushCookies()
+                    inspectPageAndHandleAuth(view)
+                }
             }
         }
 
@@ -113,6 +145,163 @@ class MainActivity : AppCompatActivity() {
         } else {
             webView.restoreState(savedInstanceState)
         }
+    }
+
+    private fun isAllowedUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        return try {
+            val uri = Uri.parse(rawUrl)
+            uri.scheme.equals("https", ignoreCase = true) &&
+                uri.host.equals(ALLOWED_HOST, ignoreCase = true)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun flushCookies() {
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Exception) {}
+    }
+
+    private fun inspectPageAndHandleAuth(view: WebView) {
+        val detectJs = """
+            (function () {
+              var form = document.querySelector('form[action="/login"]');
+              if (form) {
+                var hasErr = !!document.querySelector('.err-msg') || location.search.indexOf('err=') !== -1;
+                return hasErr ? 'login_err' : 'login';
+              }
+              if (document.getElementById('audioEl')) {
+                return 'player';
+              }
+              return 'other';
+            })();
+        """.trimIndent()
+
+        view.evaluateJavascript(detectJs) { raw ->
+            when (raw?.trim()?.removeSurrounding("\"")) {
+                "player" -> {
+                    isOnLoginPage = false
+                    handleLoginSuccess()
+                }
+                "login" -> {
+                    isOnLoginPage = true
+                    pendingLogin = null
+                    injectLoginUi(view, isError = false)
+                }
+                "login_err" -> {
+                    isOnLoginPage = true
+                    pendingLogin = null
+                    injectLoginUi(view, isError = true)
+                }
+            }
+        }
+    }
+
+    private fun handleLoginSuccess() {
+        val pending = pendingLogin ?: return
+        pendingLogin = null
+        if (pending.remember) {
+            val prev = credentialStore.load()
+            if (prev?.username != pending.username || prev.password != pending.password) {
+                if (credentialStore.save(pending.username, pending.password)) {
+                    Toast.makeText(this, "Username & password disimpan", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else if (credentialStore.hasSaved()) {
+            credentialStore.clear()
+            Toast.makeText(this, "Kredensial tersimpan dihapus", Toast.LENGTH_SHORT).show()
+        }
+        flushCookies()
+    }
+
+    private fun injectLoginUi(view: WebView, isError: Boolean) {
+        val saved = credentialStore.load()
+        val hasSaved = saved != null
+        val uJson = JSONObject.quote(if (!isError && saved != null) saved.username else "")
+        val pJson = JSONObject.quote(if (!isError && saved != null) saved.password else "")
+        val hasSavedJs = if (hasSaved) "true" else "false"
+
+        val js = """
+            (function () {
+              var form = document.querySelector('form[action="/login"]');
+              if (!form) return;
+              var u = form.querySelector('input[name="username"]');
+              var p = form.querySelector('input[name="password"]');
+              if (!u || !p) return;
+
+              var savedU = $uJson;
+              var savedP = $pJson;
+              var hasSaved = $hasSavedJs;
+
+              var wrap = document.getElementById('tidoRememberWrap');
+              if (!wrap) {
+                wrap = document.createElement('div');
+                wrap.id = 'tidoRememberWrap';
+                wrap.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:2px;font-size:13px;color:#cbd5e1;';
+
+                var label = document.createElement('label');
+                label.style.cssText = 'display:inline-flex;align-items:center;gap:8px;cursor:pointer;user-select:none;';
+
+                var cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.id = 'tidoRememberCb';
+                cb.style.cssText = 'flex:0 0 auto;width:18px;height:18px;min-width:18px;min-height:18px;padding:0;margin:0;border-radius:4px;accent-color:#38bdf8;cursor:pointer;';
+
+                var span = document.createElement('span');
+                span.textContent = 'Ingat username & password';
+
+                label.appendChild(cb);
+                label.appendChild(span);
+                wrap.appendChild(label);
+
+                var delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.id = 'tidoClearCredBtn';
+                delBtn.textContent = 'Hapus';
+                delBtn.style.cssText = 'flex:0 0 auto;background:transparent;background-image:none;border:none;box-shadow:none;color:#fca5a5;font-size:12px;font-weight:600;padding:4px 8px;margin:0;border-radius:6px;cursor:pointer;';
+                delBtn.addEventListener('click', function () {
+                  try {
+                    if (window.TidoNative && typeof window.TidoNative.clearSavedCredentials === 'function') {
+                      window.TidoNative.clearSavedCredentials();
+                    }
+                  } catch (e) {}
+                  u.value = '';
+                  p.value = '';
+                  cb.checked = false;
+                  delBtn.style.display = 'none';
+                });
+                wrap.appendChild(delBtn);
+
+                form.appendChild(wrap);
+              }
+
+              var cbEl = document.getElementById('tidoRememberCb');
+              var delEl = document.getElementById('tidoClearCredBtn');
+              if (cbEl) cbEl.checked = true;
+              if (delEl) delEl.style.display = hasSaved ? 'inline-block' : 'none';
+
+              if (savedU && savedP && !u.value && !p.value) {
+                u.value = savedU;
+                p.value = savedP;
+              }
+
+              if (!form.__tidoCredBound) {
+                form.__tidoCredBound = true;
+                form.addEventListener('submit', function () {
+                  try {
+                    if (window.TidoNative && typeof window.TidoNative.stageLoginCredentials === 'function') {
+                      var rem = cbEl ? !!cbEl.checked : false;
+                      window.TidoNative.stageLoginCredentials(String(u.value || ''), String(p.value || ''), rem);
+                    }
+                  } catch (e) {}
+                });
+              }
+            })();
+        """.trimIndent()
+
+        view.evaluateJavascript(js, null)
     }
 
     private fun connectController() {
@@ -148,6 +337,31 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getVersion(): String = "0.2-media3"
+
+        @JavascriptInterface
+        fun stageLoginCredentials(username: String, password: String, remember: Boolean) {
+            if (!isOnLoginPage) return
+            val cleanUser = username.trim()
+            pendingLogin = if (remember) {
+                if (cleanUser.isNotEmpty() && password.isNotEmpty()) {
+                    PendingLogin(cleanUser, password, true)
+                } else {
+                    null
+                }
+            } else {
+                PendingLogin("", "", false)
+            }
+        }
+
+        @JavascriptInterface
+        fun clearSavedCredentials() {
+            if (!isOnLoginPage) return
+            pendingLogin = null
+            credentialStore.clear()
+            mainHandler.post {
+                Toast.makeText(this@MainActivity, "Kredensial tersimpan dihapus", Toast.LENGTH_SHORT).show()
+            }
+        }
 
         @JavascriptInterface
         fun playUrl(url: String, title: String, artist: String, coverUrl: String, trackId: String) {
@@ -233,6 +447,16 @@ class MainActivity : AppCompatActivity() {
                 .put("audioSessionId", PlaybackService.audioSessionId)
                 .toString()
         }
+    }
+
+    override fun onPause() {
+        flushCookies()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        flushCookies()
+        super.onStop()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
