@@ -437,6 +437,17 @@ class MainActivity : AppCompatActivity() {
         fun getAudioSessionId(): Int = PlaybackService.audioSessionId
 
         @JavascriptInterface
+        fun setLikedState(trackId: String, liked: Boolean) {
+            val args = Bundle().apply {
+                putString("trackId", trackId)
+                putBoolean("liked", liked)
+            }
+            withController {
+                it.sendCustomCommand(SessionCommand(PlaybackService.CMD_SET_LIKED, Bundle.EMPTY), args)
+            }
+        }
+
+        @JavascriptInterface
         fun getStateJson(): String {
             return JSONObject()
                 .put("playing", PlaybackService.isPlayingState)

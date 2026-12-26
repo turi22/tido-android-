@@ -14,6 +14,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.session.CommandButton
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -43,6 +44,10 @@ class PlaybackService : MediaSessionService() {
         const val CMD_PLAY_URL = "id.thuhri.tido.PLAY_URL"
         const val CMD_PLAY_DASH = "id.thuhri.tido.PLAY_DASH"
         const val CMD_STOP = "id.thuhri.tido.STOP"
+        const val CMD_TOGGLE_LIKE = "id.thuhri.tido.TOGGLE_LIKE"
+        const val CMD_SET_LIKED = "id.thuhri.tido.SET_LIKED"
+
+        @Volatile var isLikedState: Boolean = false
 
         @Volatile var isPlayingState: Boolean = false
         @Volatile var positionMs: Long = 0L
@@ -233,6 +238,8 @@ class PlaybackService : MediaSessionService() {
                         .add(SessionCommand(CMD_PLAY_URL, Bundle.EMPTY))
                         .add(SessionCommand(CMD_PLAY_DASH, Bundle.EMPTY))
                         .add(SessionCommand(CMD_STOP, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_TOGGLE_LIKE, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_SET_LIKED, Bundle.EMPTY))
                         .build()
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                         .setAvailableSessionCommands(commands)
@@ -246,14 +253,36 @@ class PlaybackService : MediaSessionService() {
                     args: Bundle
                 ): ListenableFuture<SessionResult> {
                     when (customCommand.customAction) {
-                        CMD_PLAY_URL -> playDirectUrl(args)
-                        CMD_PLAY_DASH -> playDashFile(args)
-                        CMD_STOP -> stopPlayback()
+                        CMD_PLAY_URL -> {
+                            val newTid = args.getString("trackId").orEmpty()
+                            if (newTid != activeTrackId) {
+                                isLikedState = false
+                                updateLikeButton()
+                            }
+                            playDirectUrl(args)
+                        }
+                        CMD_PLAY_DASH -> {
+                            val newTid = args.getString("trackId").orEmpty()
+                            if (newTid != activeTrackId) {
+                                isLikedState = false
+                                updateLikeButton()
+                            }
+                            playDashFile(args)
+                        }
+                        CMD_STOP -> {
+                            isLikedState = false
+                            updateLikeButton()
+                            stopPlayback()
+                        }
+                        CMD_TOGGLE_LIKE -> handleToggleLike()
+                        CMD_SET_LIKED -> handleSetLiked(args)
                     }
                     return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
             })
             .build()
+
+        updateLikeButton()
     }
 
     private fun playDirectUrl(args: Bundle) {
@@ -387,6 +416,55 @@ class PlaybackService : MediaSessionService() {
 
     private fun emitEvent(event: String, payloadJson: String) {
         eventListener?.invoke(event, payloadJson)
+    }
+
+    private fun buildLikeLayout(liked: Boolean): List<CommandButton> {
+        val btn = CommandButton.Builder()
+            .setDisplayName(if (liked) "Hapus dari Disukai" else "Sukai lagu")
+            .setIconResId(if (liked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline)
+            .setSessionCommand(SessionCommand(CMD_TOGGLE_LIKE, Bundle.EMPTY))
+            .setEnabled(true)
+            .build()
+        return listOf(btn)
+    }
+
+    private fun updateLikeButton() {
+        val task = Runnable {
+            mediaSession?.setCustomLayout(buildLikeLayout(isLikedState))
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(task)
+        }
+    }
+
+    private fun handleToggleLike() {
+        if (!hasSource || activeTrackId.isBlank()) return
+        isLikedState = !isLikedState
+        updateLikeButton()
+        val payload = JSONObject()
+            .put("trackId", activeTrackId)
+            .put("liked", isLikedState)
+            .toString()
+        val notify = Runnable {
+            eventListener?.invoke("toggle_like", payload)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            notify.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(notify)
+        }
+    }
+
+    private fun handleSetLiked(args: Bundle) {
+        val trackId = args.getString("trackId").orEmpty()
+        if (trackId.isNotEmpty() && activeTrackId.isNotEmpty() && trackId != activeTrackId) return
+        val liked = args.getBoolean("liked", false)
+        if (isLikedState != liked) {
+            isLikedState = liked
+            updateLikeButton()
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
