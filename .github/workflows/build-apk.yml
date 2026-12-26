@@ -34,7 +34,7 @@ jobs:
 
       - name: Decode keystore
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_BASE64: ${{ secrets.tido }}
         run: |
           echo "$KEYSTORE_BASE64" | tr -d '\r\n[:space:]' | base64 -d > "${RUNNER_TEMP}/tido-release.jks"
           echo "TIDO_KEYSTORE_PATH=${RUNNER_TEMP}/tido-release.jks" >> "$GITHUB_ENV"
