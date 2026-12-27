@@ -93,7 +93,7 @@ class PlaybackService : MediaSessionService() {
         acquireEndedWakeLock()
         try {
             if (pendingRetryPosMs > 0L) {
-                DebugLog.i(this@PlaybackService, "RETRY", "exec tid=$activeTrackId seek=$pendingRetryPosMs try=$networkRetryCount")
+                DebugLog.i(this@PlaybackService, "RETRY", "exec tid=$activeTrackId seek=$pendingRetryPosMs try=$networkRetryCount ${netStatus()}")
                 exoPlayer.seekTo(pendingRetryPosMs)
             }
             exoPlayer.prepare()
@@ -231,7 +231,7 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                DebugLog.i(this@PlaybackService, "ERR", "code=${error.errorCodeName} msg=${error.message} tid=$activeTrackId pos=${exoPlayer.currentPosition} retry=$networkRetryCount")
+                DebugLog.i(this@PlaybackService, "ERR", "code=${error.errorCodeName} msg=${error.message} cause=${formatCauseChain(error.cause)} ${netStatus()} tid=$activeTrackId pos=${exoPlayer.currentPosition} retry=$networkRetryCount")
                 isPlayingState = false
                 mainHandler.removeCallbacks(progressRunnable)
                 if (pendingRetryTrackId.isNotEmpty() && pendingRetryTrackId != activeTrackId) {
@@ -252,6 +252,7 @@ class PlaybackService : MediaSessionService() {
                     pendingRetryTrackId = activeTrackId
                     val delayMs = networkRetryBackoffMs[networkRetryCount]
                     networkRetryCount += 1
+                    keepAliveUntilMs = maxOf(keepAliveUntilMs, android.os.SystemClock.elapsedRealtime() + delayMs + 20_000L)
                     acquireEndedWakeLock()
                     mainHandler.removeCallbacks(networkRetryRunnable)
                     mainHandler.postDelayed(networkRetryRunnable, delayMs)
@@ -512,7 +513,7 @@ class PlaybackService : MediaSessionService() {
                     setReferenceCounted(false)
                 }
             }
-            endedWakeLock?.acquire(30_000L)
+            endedWakeLock?.acquire(50_000L)
         } catch (_: Exception) {}
     }
 
@@ -579,19 +580,72 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    private fun formatCauseChain(t: Throwable?): String {
+        if (t == null) return "none"
+        val parts = mutableListOf<String>()
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 5) {
+            val c = cur
+            val msg = (c.message ?: "").replace('\n', ' ').take(120)
+            parts.add("${c.javaClass.simpleName}:$msg")
+            cur = c.cause
+            depth += 1
+        }
+        return parts.joinToString(" -> ")
+    }
+
+    private fun netStatus(): String {
+        return try {
+            val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            val transport = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                val caps = cm?.let { c -> c.activeNetwork?.let { n -> c.getNetworkCapabilities(n) } }
+                val t = when {
+                    caps == null -> "NONE"
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELL"
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETH"
+                    else -> "OTHER"
+                }
+                val inet = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                val valid = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                "$t(inet=$inet,val=$valid)"
+            } else {
+                "API<23"
+            }
+            val restrict = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                cm?.restrictBackgroundStatus ?: -1
+            } else -1
+            val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+            val doze = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                pm?.isDeviceIdleMode ?: false
+            } else false
+            val ignBat = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                pm?.isIgnoringBatteryOptimizations(packageName) ?: false
+            } else true
+            "net=$transport doze=$doze ignBat=$ignBat restrict=$restrict"
+        } catch (e: Exception) {
+            "netErr=${e.javaClass.simpleName}"
+        }
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
         return mediaSession
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
+        DebugLog.i(this, "SVC", "onTaskRemoved pwr=${player?.playWhenReady} items=${player?.mediaItemCount} state=${player?.playbackState} retry=$networkRetryCount ${netStatus()}")
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) {
             stopSelf()
         }
     }
 
     override fun onDestroy() {
+        DebugLog.i(this, "SVC", "onDestroy tid=$activeTrackId retry=$networkRetryCount")
         mainHandler.removeCallbacks(progressRunnable)
+        mainHandler.removeCallbacks(networkRetryRunnable)
         if (openedSessionId != 0) closeAudioEffectSession(openedSessionId)
         try {
             if (endedWakeLock?.isHeld == true) endedWakeLock?.release()

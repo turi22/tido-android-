@@ -91,8 +91,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
+    private fun maybeRequestIgnoreBatteryOptimizations() {
+        try {
+            val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+            val ignBat = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                pm?.isIgnoringBatteryOptimizations(packageName) ?: true
+            } else true
+            val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            val restrict = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                cm?.restrictBackgroundStatus ?: -1
+            } else -1
+            DebugLog.i(this, "ACT", "bgCheck ignBat=$ignBat restrict=$restrict")
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && !ignBat) {
+                val prefs = getSharedPreferences("tido_prefs", android.content.Context.MODE_PRIVATE)
+                if (!prefs.getBoolean("asked_ignore_battery_opt", false)) {
+                    prefs.edit().putBoolean("asked_ignore_battery_opt", true).apply()
+                    val intent = Intent(
+                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName")
+                    )
+                    try {
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            DebugLog.i(this, "ACT", "bgCheckErr=${e.javaClass.simpleName}")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        mainHandler.postDelayed({ if (!isFinishing && !isDestroyed) maybeRequestIgnoreBatteryOptimizations() }, 1_200L)
 
         credentialStore = CredentialStore(this)
         try {
