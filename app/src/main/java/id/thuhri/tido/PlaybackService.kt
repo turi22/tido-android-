@@ -78,7 +78,7 @@ class PlaybackService : MediaSessionService() {
     private var networkRetryCount: Int = 0
     private var pendingRetryPosMs: Long = 0L
     private var pendingRetryTrackId: String = ""
-    private val networkRetryBackoffMs = longArrayOf(1_500L, 3_000L, 6_000L, 10_000L)
+    private val networkRetryBackoffMs = longArrayOf(1_500L, 3_000L, 5_000L, 8_000L, 12_000L, 15_000L, 20_000L, 25_000L)
     private val networkRetryRunnable = Runnable {
         if (
             !hasSource ||
