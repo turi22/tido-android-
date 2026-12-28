@@ -210,7 +210,7 @@ class PlaybackService : MediaSessionService() {
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .build()
                 val aaSink = AAudioMmapSink(context).also {
-                    it.setDesiredEnabled(AudioPathHelper.loadPeq(context).aaudioMmap)
+                    it.setDesiredMode(AudioPathHelper.loadPeq(context).aaudioMode)
                     aaudioSinkRef = it
                 }
                 return object : androidx.media3.exoplayer.audio.ForwardingAudioSink(rawSink) {
@@ -722,10 +722,10 @@ class PlaybackService : MediaSessionService() {
     private fun applyPeqFromPrefs() {
         val cfg = AudioPathHelper.loadPeq(this)
         if (::peqProcessor.isInitialized) peqProcessor.updateConfig(cfg)
-        aaudioSinkRef?.setDesiredEnabled(cfg.aaudioMmap)
+        aaudioSinkRef?.setDesiredMode(cfg.aaudioMode)
         val status = AudioPathHelper.applyUsbBitPerfect(this, cfg.bitPerfectUsb, Companion.lastSampleRate, Companion.lastEncoding)
         Companion.lastMixerStatus = status
-        DebugLog.i(this, "AUD", "peq=${cfg.enabled} preamp=${cfg.preampDb} usbBP=${cfg.bitPerfectUsb} aaudio=${cfg.aaudioMmap} sr=${Companion.lastSampleRate} mixer=$status")
+        DebugLog.i(this, "AUD", "peq=${cfg.enabled} preamp=${cfg.preampDb} usbBP=${cfg.bitPerfectUsb} aaMode=${cfg.aaudioMode} sr=${Companion.lastSampleRate} mixer=$status")
     }
 
     private fun closeAudioEffectSession(sessionId: Int) {

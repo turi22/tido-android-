@@ -26,7 +26,7 @@ object AAudioNative {
     fun isSupported(): Boolean = loaded
 
     @JvmStatic external fun nativeProbe(): Boolean
-    @JvmStatic external fun nativeOpen(inSampleRate: Int, inChannels: Int, allowShared: Boolean): Long
+    @JvmStatic external fun nativeOpen(inSampleRate: Int, inChannels: Int, mode: Int): Long
     @JvmStatic external fun nativeStart(handle: Long): Boolean
     @JvmStatic external fun nativePause(handle: Long)
     @JvmStatic external fun nativeFlush(handle: Long)

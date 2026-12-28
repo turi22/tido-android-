@@ -17,6 +17,7 @@ data class PeqConfig(
     val limiter: Boolean = true,
     val bitPerfectUsb: Boolean = false,
     val aaudioMmap: Boolean = false,
+    val aaudioMode: Int = 0,
     val bands: List<PeqBand> = emptyList()
 ) {
     companion object {
@@ -28,6 +29,7 @@ data class PeqConfig(
             limiter = true,
             bitPerfectUsb = false,
             aaudioMmap = false,
+            aaudioMode = 0,
             bands = listOf(31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0)
                 .mapIndexed { i, f ->
                     val tp = if (i == 0) "LS" else if (i == 9) "HS" else "PK"
@@ -54,12 +56,20 @@ data class PeqConfig(
                         )
                     )
                 }
+                val aaMode = if (o.has("aaudioMode")) {
+                    o.optInt("aaudioMode", 0).coerceIn(0, 2)
+                } else if (o.optBoolean("aaudioMmap", false)) {
+                    2
+                } else {
+                    0
+                }
                 PeqConfig(
                     enabled = o.optBoolean("enabled", false),
                     preampDb = o.optDouble("preampDb", 0.0).coerceIn(-24.0, 12.0),
                     limiter = o.optBoolean("limiter", true),
                     bitPerfectUsb = o.optBoolean("bitPerfectUsb", false),
-                    aaudioMmap = o.optBoolean("aaudioMmap", false),
+                    aaudioMmap = aaMode != 0,
+                    aaudioMode = aaMode,
                     bands = if (list.isEmpty()) defaultConfig().bands else list
                 )
             } catch (_: Exception) {
@@ -79,7 +89,7 @@ data class PeqConfig(
         }
         return JSONObject()
             .put("enabled", enabled).put("preampDb", preampDb)
-            .put("limiter", limiter).put("bitPerfectUsb", bitPerfectUsb).put("aaudioMmap", aaudioMmap)
+            .put("limiter", limiter).put("bitPerfectUsb", bitPerfectUsb).put("aaudioMmap", aaudioMode != 0).put("aaudioMode", aaudioMode)
             .put("bands", arr).toString()
     }
 }

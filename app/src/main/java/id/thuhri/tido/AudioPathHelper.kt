@@ -93,7 +93,7 @@ object AudioPathHelper {
         }
         val obj = loadPresetsObj(ctx).optJSONObject(bound) ?: return null
         val presetCfg = PeqConfig.fromJson(obj.toString())
-        savePeq(ctx, presetCfg.copy(enabled = true, bitPerfectUsb = cur.bitPerfectUsb, aaudioMmap = cur.aaudioMmap).toJson())
+        savePeq(ctx, presetCfg.copy(enabled = true, bitPerfectUsb = cur.bitPerfectUsb, aaudioMmap = cur.aaudioMmap, aaudioMode = cur.aaudioMode).toJson())
         return bound
     }
 
@@ -243,6 +243,7 @@ object AudioPathHelper {
             .put("aaudioFormat", AAudioMmapState.formatLabel)
             .put("aaudioMode", AAudioMmapState.modeLabel)
             .put("aaudioXruns", AAudioMmapState.xruns)
+            .put("aaudioDesiredMode", loadPeq(ctx).aaudioMode)
             .put("sdkInt", Build.VERSION.SDK_INT).toString()
     }
 

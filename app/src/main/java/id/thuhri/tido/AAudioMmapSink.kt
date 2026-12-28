@@ -14,21 +14,31 @@ import kotlin.math.abs
 
 @OptIn(UnstableApi::class)
 class AAudioMmapSink(private val context: Context) {
+    companion object {
+        const val MODE_STANDARD = 0
+        const val MODE_SHARED = 1
+        const val MODE_EXCLUSIVE = 2
+    }
+
     enum class SwitchEvent { NONE, TO_AAUDIO, TO_DEFAULT }
 
-    @Volatile private var desiredEnabled: Boolean = false
+    private val handleLock = Any()
+
+    @Volatile private var desiredMode: Int = MODE_STANDARD
+    @Volatile private var failedMode: Int = MODE_STANDARD
     @Volatile private var playbackSpeed: Float = 1f
     @Volatile private var playbackPitch: Float = 1f
-    private var sinkListener: AudioSink.Listener? = null
+    @Volatile private var handle: Long = 0L
+    @Volatile private var active: Boolean = false
+    @Volatile private var activeMode: Int = MODE_STANDARD
+    @Volatile private var streamStarted: Boolean = false
 
-    private var handle: Long = 0L
+    private var sinkListener: AudioSink.Listener? = null
     private var inRate: Int = 0
     private var inCh: Int = 0
     private var inEnc: Int = C.ENCODING_INVALID
-    private var active: Boolean = false
     private var playing: Boolean = false
     private var volume: Float = 1f
-    private var failedForRoute: Boolean = false
     private var lastRouteKey: String = ""
 
     private var startMediaTimeUs: Long = C.TIME_UNSET
@@ -40,13 +50,20 @@ class AAudioMmapSink(private val context: Context) {
 
     fun setListener(l: AudioSink.Listener?) { sinkListener = l }
 
-    fun setDesiredEnabled(enable: Boolean) {
-        if (desiredEnabled != enable) {
-            desiredEnabled = enable
-            failedForRoute = false
-            if (!enable) {
-                closeStream()
+    fun setDesiredMode(mode: Int) {
+        val m = mode.coerceIn(MODE_STANDARD, MODE_EXCLUSIVE)
+        if (desiredMode != m) {
+            desiredMode = m
+            failedMode = MODE_STANDARD
+            if (m == MODE_STANDARD && !isActive()) {
                 AAudioMmapState.status = ""
+                AAudioMmapState.modeLabel = ""
+            } else if (m != activeMode) {
+                AAudioMmapState.status = when (m) {
+                    MODE_SHARED -> "Beralih ke Shared..."
+                    MODE_EXCLUSIVE -> "Beralih ke Exclusive..."
+                    else -> "Beralih ke Standar..."
+                }
             }
         }
     }
@@ -60,18 +77,20 @@ class AAudioMmapSink(private val context: Context) {
 
     fun setVolume(vol: Float) {
         volume = vol.coerceIn(0f, 1f)
-        val h = handle
-        if (h != 0L) AAudioNative.nativeSetVolume(h, volume)
+        synchronized(handleLock) {
+            val h = handle
+            if (h != 0L) AAudioNative.nativeSetVolume(h, volume)
+        }
     }
 
     fun configure(fmt: Format) {
-        val changed = inRate != fmt.sampleRate || inCh != fmt.channelCount || inEnc != fmt.pcmEncoding
+        val changed = inRate != fmt.sampleRate || inCh != fmt.channelCount
         inRate = fmt.sampleRate
         inCh = fmt.channelCount
         inEnc = fmt.pcmEncoding
         if (changed) {
             closeStream()
-            failedForRoute = false
+            failedMode = MODE_STANDARD
         }
         startMediaTimeUs = C.TIME_UNSET
         frameBase = 0L
@@ -80,8 +99,8 @@ class AAudioMmapSink(private val context: Context) {
         eosEmptyMs = 0L
     }
 
-    private fun checkEligible(): Pair<Boolean, String> {
-        if (!desiredEnabled) return false to ""
+    private fun checkEligible(targetMode: Int): Pair<Boolean, String> {
+        if (targetMode == MODE_STANDARD) return false to ""
         if (!AAudioNative.isSupported()) return false to "Tidak didukung"
         if (inRate <= 0 || inCh <= 0) return false to ""
         if (abs(playbackSpeed - 1f) > 0.01f || abs(playbackPitch - 1f) > 0.01f) {
@@ -91,7 +110,7 @@ class AAudioMmapSink(private val context: Context) {
         val rk = AudioPathHelper.deviceKey(activeDev)
         if (rk != lastRouteKey) {
             lastRouteKey = rk
-            failedForRoute = false
+            failedMode = MODE_STANDARD
         }
         if (activeDev != null && AudioPathHelper.isBtType(activeDev.type)) {
             return false to "Dilewati (Bluetooth → Standar)"
@@ -100,34 +119,45 @@ class AAudioMmapSink(private val context: Context) {
         if (cfg.bitPerfectUsb && AudioPathHelper.findUsbOut(context) != null) {
             return false to "Dilewati (USB Bit-Perfect aktif)"
         }
-        if (failedForRoute) {
-            return false to "Fallback: Standar (AAudio gagal)"
+        if (failedMode == targetMode) {
+            val modeTxt = if (targetMode == MODE_EXCLUSIVE) "Exclusive" else "Shared"
+            return false to "Fallback: Standar ($modeTxt gagal)"
         }
         return true to ""
     }
 
     fun syncMode(isPlaying: Boolean, presentationTimeUs: Long): SwitchEvent {
         playing = isPlaying
-        val (eligible, reason) = checkEligible()
+        val targetMode = desiredMode
+        if (targetMode != activeMode && handle != 0L) {
+            closeStream()
+            if (targetMode == MODE_STANDARD) {
+                AAudioMmapState.status = ""
+                return SwitchEvent.TO_DEFAULT
+            }
+        }
+        val (eligible, reason) = checkEligible(targetMode)
         if (!eligible) {
             if (isActive()) {
                 closeStream()
-                AAudioMmapState.active = false
                 AAudioMmapState.status = reason
                 return SwitchEvent.TO_DEFAULT
             }
-            if (desiredEnabled && reason.isNotEmpty()) AAudioMmapState.status = reason
+            if (targetMode != MODE_STANDARD && reason.isNotEmpty()) AAudioMmapState.status = reason
             return SwitchEvent.NONE
         }
-        if (handle != 0L && AAudioNative.nativeIsDisconnected(handle)) {
+        val disconnected = synchronized(handleLock) {
+            handle != 0L && AAudioNative.nativeIsDisconnected(handle)
+        }
+        if (disconnected) {
             closeStream()
-            AAudioMmapState.active = false
         }
         if (handle == 0L) {
-            if (!openStream()) {
-                failedForRoute = true
+            if (!openStream(targetMode)) {
+                failedMode = targetMode
+                val modeTxt = if (targetMode == MODE_EXCLUSIVE) "Exclusive" else "Shared"
                 AAudioMmapState.active = false
-                AAudioMmapState.status = "Fallback: Standar (err=${AAudioNative.nativeGetLastError()})"
+                AAudioMmapState.status = "Fallback: Standar ($modeTxt gagal, err=${AAudioNative.nativeGetLastError()})"
                 return SwitchEvent.TO_DEFAULT
             }
             startMediaTimeUs = presentationTimeUs
@@ -135,25 +165,34 @@ class AAudioMmapSink(private val context: Context) {
             writtenFrames = 0L
             eos = false
             eosEmptyMs = 0L
-            if (isPlaying) AAudioNative.nativeStart(handle)
             return SwitchEvent.TO_AAUDIO
         }
         return SwitchEvent.NONE
     }
 
-    private fun openStream(): Boolean {
-        val h = AAudioNative.nativeOpen(inRate, inCh, true)
-        if (h == 0L) return false
-        handle = h
-        active = true
-        AAudioNative.nativeSetVolume(h, volume)
-        val outSr = AAudioNative.nativeGetOutSampleRate(h)
-        val outFmt = AAudioNative.nativeGetOutFormat(h)
-        val sharing = AAudioNative.nativeGetSharingMode(h)
-        val perf = AAudioNative.nativeGetPerfMode(h)
+    private fun openStream(mode: Int): Boolean {
+        val h: Long
+        val outSr: Int
+        val outFmt: Int
+        val sharing: Int
+        val perf: Int
+        synchronized(handleLock) {
+            h = AAudioNative.nativeOpen(inRate, inCh, mode)
+            if (h == 0L) return false
+            handle = h
+            active = true
+            activeMode = mode
+            streamStarted = false
+            AAudioNative.nativeSetVolume(h, volume)
+            outSr = AAudioNative.nativeGetOutSampleRate(h)
+            outFmt = AAudioNative.nativeGetOutFormat(h)
+            sharing = AAudioNative.nativeGetSharingMode(h)
+            perf = AAudioNative.nativeGetPerfMode(h)
+        }
         val modeLbl = when {
-            sharing == 0 && perf == 12 -> "Eksklusif (MMAP)"
-            perf == 12 -> "Shared (Fast)"
+            sharing == 0 && perf == 12 -> "Exclusive (MMAP)"
+            sharing == 1 && perf == 12 -> "Shared (Fast)"
+            sharing == 1 -> "Shared (AAudio)"
             else -> "AAudio"
         }
         val fmtLbl = if (outFmt == 2) "PCM 32-bit Float" else "PCM 16-bit"
@@ -163,16 +202,20 @@ class AAudioMmapSink(private val context: Context) {
         AAudioMmapState.formatLabel = fmtLbl
         AAudioMmapState.modeLabel = modeLbl
         AAudioMmapState.xruns = 0
-        DebugLog.i(context, "AAUD", "open $modeLbl out=${outSr}Hz $fmtLbl in=${inRate}Hz/${inCh}ch")
+        DebugLog.i(context, "AAUD", "open $modeLbl mode=$mode out=${outSr}Hz $fmtLbl in=${inRate}Hz/${inCh}ch")
         return true
     }
 
     private fun closeStream() {
-        val h = handle
-        handle = 0L
-        active = false
-        if (h != 0L) {
-            AAudioNative.nativeClose(h)
+        synchronized(handleLock) {
+            val h = handle
+            handle = 0L
+            active = false
+            activeMode = MODE_STANDARD
+            streamStarted = false
+            if (h != 0L) {
+                AAudioNative.nativeClose(h)
+            }
         }
         AAudioMmapState.active = false
         AAudioMmapState.sampleRate = 0
@@ -183,12 +226,23 @@ class AAudioMmapSink(private val context: Context) {
 
     fun play() {
         playing = true
-        if (handle != 0L) AAudioNative.nativeStart(handle)
+        synchronized(handleLock) {
+            val h = handle
+            if (h != 0L && desiredMode == activeMode && !streamStarted && AAudioNative.nativeGetRingFrames(h) > 0) {
+                if (AAudioNative.nativeStart(h)) streamStarted = true
+            }
+        }
     }
 
     fun pause() {
         playing = false
-        if (handle != 0L) AAudioNative.nativePause(handle)
+        synchronized(handleLock) {
+            val h = handle
+            if (h != 0L) {
+                AAudioNative.nativePause(h)
+                streamStarted = false
+            }
+        }
     }
 
     fun handleDiscontinuity() {
@@ -196,21 +250,24 @@ class AAudioMmapSink(private val context: Context) {
     }
 
     fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long): Boolean {
-        val h = handle
-        if (h == 0L || !active) return false
+        val snapH = handle
+        if (snapH == 0L || !active) return false
         if (eos) {
             eos = false
             eosEmptyMs = 0L
             startMediaTimeUs = presentationTimeUs
-            frameBase = AAudioNative.nativeGetPlayedFrames(h)
+            frameBase = synchronized(handleLock) {
+                val h = handle
+                if (h != 0L) AAudioNative.nativeGetPlayedFrames(h) else 0L
+            }
             writtenFrames = 0L
         } else if (startMediaTimeUs == C.TIME_UNSET) {
             startMediaTimeUs = presentationTimeUs
-            frameBase = AAudioNative.nativeGetPlayedFrames(h)
+            frameBase = synchronized(handleLock) {
+                val h = handle
+                if (h != 0L) AAudioNative.nativeGetPlayedFrames(h) else 0L
+            }
             writtenFrames = 0L
-        }
-        if (playing) {
-            AAudioNative.nativeStart(h)
         }
         val bps = when (inEnc) {
             C.ENCODING_PCM_16BIT -> 2
@@ -256,7 +313,27 @@ class AAudioMmapSink(private val context: Context) {
             buffer.order(origOrder)
         }
 
-        val wrote = AAudioNative.nativeWriteFloat(h, floatBuf, availFrames)
+        val wrote: Int
+        val xruns: Int
+        synchronized(handleLock) {
+            val h = handle
+            if (h == 0L || !active) {
+                buffer.position(startPos)
+                return false
+            }
+            wrote = AAudioNative.nativeWriteFloat(h, floatBuf, availFrames)
+            if (wrote >= 0) {
+                if (playing && !streamStarted) {
+                    val prefillTarget = (inRate / 40).coerceIn(256, 2048)
+                    if (AAudioNative.nativeGetRingFrames(h) >= prefillTarget || eos) {
+                        if (AAudioNative.nativeStart(h)) streamStarted = true
+                    }
+                }
+                xruns = AAudioNative.nativeGetXRunCount(h)
+            } else {
+                xruns = 0
+            }
+        }
         if (wrote < 0) {
             buffer.position(startPos)
             closeStream()
@@ -265,7 +342,7 @@ class AAudioMmapSink(private val context: Context) {
         }
         writtenFrames += wrote
         buffer.position(startPos + wrote * frameBytes)
-        AAudioMmapState.xruns = AAudioNative.nativeGetXRunCount(h)
+        AAudioMmapState.xruns = xruns
         if (wrote > 0 && playing) {
             sinkListener?.onPositionAdvancing(System.currentTimeMillis())
         }
@@ -274,13 +351,21 @@ class AAudioMmapSink(private val context: Context) {
 
     fun playToEndOfStream() {
         eos = true
+        synchronized(handleLock) {
+            val h = handle
+            if (h != 0L && playing && !streamStarted && AAudioNative.nativeGetRingFrames(h) > 0) {
+                if (AAudioNative.nativeStart(h)) streamStarted = true
+            }
+        }
     }
 
     fun isEnded(): Boolean {
         if (!eos) return false
-        val h = handle
-        if (h == 0L) return true
-        val ring = AAudioNative.nativeGetRingFrames(h)
+        val ring = synchronized(handleLock) {
+            val h = handle
+            if (h == 0L) return true
+            AAudioNative.nativeGetRingFrames(h)
+        }
         if (ring > 0) {
             eosEmptyMs = 0L
             return false
@@ -291,24 +376,31 @@ class AAudioMmapSink(private val context: Context) {
     }
 
     fun hasPendingData(): Boolean {
-        val h = handle
-        if (h == 0L) return false
-        if (AAudioNative.nativeGetRingFrames(h) > 0) return true
-        val played = (AAudioNative.nativeGetPlayedFrames(h) - frameBase).coerceAtLeast(0L)
-        return writtenFrames > played
+        synchronized(handleLock) {
+            val h = handle
+            if (h == 0L) return false
+            if (AAudioNative.nativeGetRingFrames(h) > 0) return true
+            val played = (AAudioNative.nativeGetPlayedFrames(h) - frameBase).coerceAtLeast(0L)
+            return writtenFrames > played
+        }
     }
 
     fun getCurrentPositionUs(sourceEnded: Boolean): Long {
         if (startMediaTimeUs == C.TIME_UNSET || inRate <= 0) return AudioSink.CURRENT_POSITION_NOT_SET
-        val h = handle
-        if (h == 0L) return startMediaTimeUs
-        val played = (AAudioNative.nativeGetPlayedFrames(h) - frameBase).coerceAtLeast(0L)
+        val played = synchronized(handleLock) {
+            val h = handle
+            if (h == 0L) return startMediaTimeUs
+            (AAudioNative.nativeGetPlayedFrames(h) - frameBase).coerceAtLeast(0L)
+        }
         val clamped = if (sourceEnded && eos) played.coerceAtMost(writtenFrames) else played
         return startMediaTimeUs + (clamped * 1_000_000L) / inRate.toLong()
     }
 
     fun flush() {
-        if (handle != 0L) AAudioNative.nativeFlush(handle)
+        synchronized(handleLock) {
+            val h = handle
+            if (h != 0L) AAudioNative.nativeFlush(h)
+        }
         startMediaTimeUs = C.TIME_UNSET
         frameBase = 0L
         writtenFrames = 0L
@@ -323,7 +415,7 @@ class AAudioMmapSink(private val context: Context) {
         writtenFrames = 0L
         eos = false
         eosEmptyMs = 0L
-        failedForRoute = false
-        if (!desiredEnabled) AAudioMmapState.status = ""
+        failedMode = MODE_STANDARD
+        if (desiredMode == MODE_STANDARD) AAudioMmapState.status = ""
     }
 }
