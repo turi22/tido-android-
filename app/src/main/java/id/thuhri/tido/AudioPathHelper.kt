@@ -16,16 +16,85 @@ import org.json.JSONObject
 object AudioPathHelper {
     private const val PREFS = "tido_audio_peq"
     private const val KEY_PEQ = "peq_json"
+    private const val KEY_PRESETS = "peq_presets_json"
+    private const val KEY_DEV_MAP = "peq_device_map_json"
+    private const val KEY_AUTO = "peq_auto_switch"
+    const val PRESET_OFF = "__OFF__"
 
-    fun loadPeq(context: Context): PeqConfig {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_PEQ, null)
-        return PeqConfig.fromJson(raw)
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun loadPeq(ctx: Context): PeqConfig =
+        PeqConfig.fromJson(prefs(ctx).getString(KEY_PEQ, null))
+
+    fun savePeq(ctx: Context, rawJson: String): PeqConfig {
+        val cfg = PeqConfig.fromJson(rawJson)
+        prefs(ctx).edit().putString(KEY_PEQ, cfg.toJson()).apply()
+        return cfg
     }
 
-    fun savePeq(context: Context, rawJson: String): PeqConfig {
-        val cfg = PeqConfig.fromJson(rawJson)
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_PEQ, cfg.toJson()).apply()
-        return cfg
+    fun loadPresetsObj(ctx: Context): JSONObject = try {
+        JSONObject(prefs(ctx).getString(KEY_PRESETS, "{}") ?: "{}")
+    } catch (_: Exception) { JSONObject() }
+
+    fun loadPresetsJson(ctx: Context): String = loadPresetsObj(ctx).toString()
+
+    fun savePresetsJson(ctx: Context, rawJson: String): String {
+        val clean = JSONObject()
+        try {
+            val src = JSONObject(rawJson)
+            val keys = src.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                if (k.isEmpty() || k == PRESET_OFF) continue
+                val v = src.optJSONObject(k) ?: continue
+                clean.put(k, JSONObject(PeqConfig.fromJson(v.toString()).toJson()))
+            }
+        } catch (_: Exception) {}
+        prefs(ctx).edit().putString(KEY_PRESETS, clean.toString()).apply()
+        return clean.toString()
+    }
+
+    fun loadDeviceMapObj(ctx: Context): JSONObject = try {
+        JSONObject(prefs(ctx).getString(KEY_DEV_MAP, "{}") ?: "{}")
+    } catch (_: Exception) { JSONObject() }
+
+    fun isAutoSwitchEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_AUTO, false)
+
+    fun setAutoSwitchEnabled(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_AUTO, enabled).apply()
+    }
+
+    fun getBoundPreset(ctx: Context, devKey: String): String? {
+        val v = loadDeviceMapObj(ctx).optString(devKey, "").trim()
+        return v.ifEmpty { null }
+    }
+
+    fun bindDevicePreset(ctx: Context, devKey: String, presetName: String): String? {
+        val k = devKey.trim()
+        val p = presetName.trim()
+        val map = loadDeviceMapObj(ctx)
+        if (k.isNotEmpty()) {
+            if (p.isEmpty()) map.remove(k) else map.put(k, p)
+            prefs(ctx).edit().putString(KEY_DEV_MAP, map.toString()).apply()
+        }
+        val activeKey = deviceKey(findActiveOutput(ctx))
+        return if (isAutoSwitchEnabled(ctx) && k == activeKey && p.isNotEmpty()) {
+            applyPresetForDevice(ctx, activeKey)
+        } else null
+    }
+
+    fun applyPresetForDevice(ctx: Context, devKey: String): String? {
+        if (!isAutoSwitchEnabled(ctx)) return null
+        val bound = getBoundPreset(ctx, devKey) ?: return null
+        val cur = loadPeq(ctx)
+        if (bound == PRESET_OFF) {
+            savePeq(ctx, cur.copy(enabled = false).toJson())
+            return "Bypass (PEQ OFF)"
+        }
+        val obj = loadPresetsObj(ctx).optJSONObject(bound) ?: return null
+        val presetCfg = PeqConfig.fromJson(obj.toString())
+        savePeq(ctx, presetCfg.copy(enabled = true, bitPerfectUsb = cur.bitPerfectUsb).toJson())
+        return bound
     }
 
     fun encodingName(enc: Int): String = when (enc) {
@@ -42,18 +111,11 @@ object AudioPathHelper {
         AudioFormat.ENCODING_PCM_24BIT_PACKED -> "PCM 24-bit"
         AudioFormat.ENCODING_PCM_32BIT -> "PCM 32-bit"
         AudioFormat.ENCODING_PCM_FLOAT -> "PCM 32-bit Float"
-        AudioFormat.ENCODING_IEC61937 -> "IEC61937"
         AudioFormat.ENCODING_AC3 -> "AC3"
         AudioFormat.ENCODING_E_AC3 -> "E-AC3"
-        AudioFormat.ENCODING_E_AC3_JOC -> "E-AC3 JOC"
-        AudioFormat.ENCODING_AC4 -> "AC-4"
         AudioFormat.ENCODING_DTS -> "DTS"
-        AudioFormat.ENCODING_DTS_HD -> "DTS-HD"
-        AudioFormat.ENCODING_DOLBY_TRUEHD -> "TrueHD"
         AudioFormat.ENCODING_MP3 -> "MP3"
         AudioFormat.ENCODING_AAC_LC -> "AAC-LC"
-        AudioFormat.ENCODING_AAC_HE_V1 -> "HE-AAC v1"
-        AudioFormat.ENCODING_AAC_HE_V2 -> "HE-AAC v2"
         else -> "enc=$enc"
     }
 
@@ -65,89 +127,96 @@ object AudioPathHelper {
         else -> AudioFormat.ENCODING_INVALID
     }
 
-    private fun isUsbType(type: Int): Boolean =
-        type == AudioDeviceInfo.TYPE_USB_DEVICE || type == AudioDeviceInfo.TYPE_USB_HEADSET
+    private fun isUsbType(t: Int) = t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET
+    private fun isBtType(t: Int) = t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_HEARING_AID ||
+        t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLE_SPEAKER || t == AudioDeviceInfo.TYPE_BLE_BROADCAST
+    private fun isWiredType(t: Int) = t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+        t == AudioDeviceInfo.TYPE_LINE_ANALOG || t == AudioDeviceInfo.TYPE_LINE_DIGITAL
 
-    private fun isBluetoothType(type: Int): Boolean =
-        type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-            type == AudioDeviceInfo.TYPE_HEARING_AID ||
-            type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-            type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
-            type == AudioDeviceInfo.TYPE_BLE_BROADCAST
-
-    private fun isWiredType(type: Int): Boolean =
-        type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-            type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
-            type == AudioDeviceInfo.TYPE_LINE_DIGITAL
-
-    private fun outputTypeLabel(type: Int): String = when {
-        isUsbType(type) -> "USB DAC"
-        type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
-        type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-            type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
-            type == AudioDeviceInfo.TYPE_BLE_BROADCAST -> "Bluetooth LE Audio"
-        type == AudioDeviceInfo.TYPE_HEARING_AID -> "Bluetooth Hearing Aid"
-        type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-            type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-            type == AudioDeviceInfo.TYPE_LINE_ANALOG -> "DAC Internal (Jack/Wired)"
-        type == AudioDeviceInfo.TYPE_LINE_DIGITAL -> "Digital Line Out"
-        type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "DAC Internal (Speaker)"
-        type == AudioDeviceInfo.TYPE_HDMI ||
-            type == AudioDeviceInfo.TYPE_HDMI_ARC ||
-            type == AudioDeviceInfo.TYPE_HDMI_EARC -> "HDMI"
-        else -> "Output Lain ($type)"
+    private fun outputTypeLabel(t: Int): String = when {
+        isUsbType(t) -> "USB DAC"
+        t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
+        t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLE_SPEAKER || t == AudioDeviceInfo.TYPE_BLE_BROADCAST -> "Bluetooth LE Audio"
+        t == AudioDeviceInfo.TYPE_HEARING_AID -> "Bluetooth Hearing Aid"
+        t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_LINE_ANALOG -> "DAC Internal (Jack/Wired)"
+        t == AudioDeviceInfo.TYPE_LINE_DIGITAL -> "Digital Line Out"
+        t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "DAC Internal (Speaker)"
+        t == AudioDeviceInfo.TYPE_HDMI || t == AudioDeviceInfo.TYPE_HDMI_ARC || t == AudioDeviceInfo.TYPE_HDMI_EARC -> "HDMI"
+        else -> "Output ($t)"
     }
 
-    fun findUsbOut(context: Context): AudioDeviceInfo? {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    fun deviceKey(dev: AudioDeviceInfo?): String {
+        if (dev == null) return "unknown"
+        val clean = dev.productName?.toString()?.trim()?.lowercase()
+            ?.replace(Regex("[^a-z0-9]+"), "_")?.trim('_').orEmpty()
+        return when {
+            isUsbType(dev.type) -> "usb:" + clean.ifEmpty { "generic" }
+            isBtType(dev.type) -> "bt:" + clean.ifEmpty { "generic" }
+            isWiredType(dev.type) -> "wired:jack"
+            dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker:builtin"
+            else -> "t${dev.type}:" + clean.ifEmpty { "out" }
+        }
+    }
+
+    fun deviceLabel(dev: AudioDeviceInfo?): String {
+        if (dev == null) return "Tidak diketahui"
+        val tp = outputTypeLabel(dev.type)
+        val nm = dev.productName?.toString()?.trim().orEmpty()
+        return if ((isUsbType(dev.type) || isBtType(dev.type)) && nm.isNotEmpty()) "$tp • $nm" else tp
+    }
+
+    fun findUsbOut(ctx: Context): AudioDeviceInfo? {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { isUsbType(it.type) }
     }
 
-    fun findActiveOutput(context: Context): AudioDeviceInfo? {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    fun findActiveOutput(ctx: Context): AudioDeviceInfo? {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             try {
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
                 val routed = am.getAudioDevicesForAttributes(attrs)
                 if (routed.isNotEmpty()) return routed.firstOrNull { it.isSink } ?: routed.first()
             } catch (_: Exception) {}
         }
         val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         return outs.firstOrNull { isUsbType(it.type) }
-            ?: outs.firstOrNull { isBluetoothType(it.type) }
+            ?: outs.firstOrNull { isBtType(it.type) }
             ?: outs.firstOrNull { isWiredType(it.type) }
             ?: outs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
             ?: outs.firstOrNull()
     }
 
-    fun getAudioPathInfo(context: Context): String {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val usb = findUsbOut(context)
-        val active = findActiveOutput(context)
+    fun getDeviceConfigJson(ctx: Context): String {
+        val active = findActiveOutput(ctx)
+        return JSONObject()
+            .put("autoSwitch", isAutoSwitchEnabled(ctx))
+            .put("deviceKey", deviceKey(active))
+            .put("deviceLabel", deviceLabel(active))
+            .put("bindings", loadDeviceMapObj(ctx)).toString()
+    }
+
+    fun getAudioPathInfo(ctx: Context): String {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val usb = findUsbOut(ctx)
+        val active = findActiveOutput(ctx)
+        val key = deviceKey(active)
         val ratesArr = JSONArray()
         val encsArr = JSONArray()
         if (active != null) {
             active.sampleRates.distinct().sorted().forEach { ratesArr.put(it) }
             active.encodings.map { androidEncodingName(it) }.distinct().forEach { encsArr.put(it) }
         }
-        val nativeSr = try {
-            am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 0
-        } catch (_: Exception) {
-            0
-        }
+        val nativeSr = try { am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 0 } catch (_: Exception) { 0 }
         val bpArr = JSONArray()
         if (Build.VERSION.SDK_INT >= 34 && active != null && isUsbType(active.type)) {
             try {
                 am.getSupportedMixerAttributes(active)
                     .filter { it.mixerBehavior == android.media.AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT }
                     .map { "${it.format.sampleRate} Hz / ${androidEncodingName(it.format.encoding)}" }
-                    .distinct()
-                    .take(12)
-                    .forEach { bpArr.put(it) }
+                    .distinct().take(12).forEach { bpArr.put(it) }
             } catch (_: Exception) {}
         }
         return JSONObject()
@@ -163,18 +232,20 @@ object AudioPathHelper {
             .put("outputEncodings", encsArr)
             .put("nativeSampleRate", nativeSr)
             .put("bitPerfectFormats", bpArr)
-            .put("sdkInt", Build.VERSION.SDK_INT)
-            .toString()
+            .put("deviceKey", key)
+            .put("deviceLabel", deviceLabel(active))
+            .put("autoSwitch", isAutoSwitchEnabled(ctx))
+            .put("boundPreset", getBoundPreset(ctx, key) ?: "")
+            .put("sdkInt", Build.VERSION.SDK_INT).toString()
     }
 
-    fun applyUsbBitPerfect(context: Context, enable: Boolean, sampleRate: Int, media3Enc: Int): String {
+    fun applyUsbBitPerfect(ctx: Context, enable: Boolean, sampleRate: Int, media3Enc: Int): String {
         if (Build.VERSION.SDK_INT < 34) return "USB bit-perfect butuh Android 14+"
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val usb = findUsbOut(context) ?: return if (enable) "USB DAC tidak terdeteksi" else "Standar"
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val usb = findUsbOut(ctx) ?: return if (enable) "USB DAC tidak terdeteksi" else "Standar"
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
         return try {
             if (!enable) {
                 am.clearPreferredMixerAttributes(attrs, usb)
@@ -190,8 +261,6 @@ object AudioPathHelper {
                 else if (am.setPreferredMixerAttributes(attrs, usb, match)) "USB bit-perfect ${match.format.sampleRate}Hz (${usb.productName})"
                 else "Gagal set bit-perfect (${usb.productName})"
             }
-        } catch (e: Exception) {
-            "Bit-perfect err: ${e.javaClass.simpleName}"
-        }
+        } catch (e: Exception) { "Bit-perfect err: ${e.javaClass.simpleName}" }
     }
 }

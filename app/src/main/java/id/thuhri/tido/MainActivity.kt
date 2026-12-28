@@ -879,8 +879,36 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun getAudioPathInfo(): String {
-            return AudioPathHelper.getAudioPathInfo(this@MainActivity)
+        fun getAudioPathInfo(): String = AudioPathHelper.getAudioPathInfo(this@MainActivity)
+
+        @JavascriptInterface
+        fun getPeqPresets(): String = AudioPathHelper.loadPresetsJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun savePeqPresets(json: String): String = AudioPathHelper.savePresetsJson(this@MainActivity, json)
+
+        @JavascriptInterface
+        fun getPeqDeviceConfig(): String = AudioPathHelper.getDeviceConfigJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun setPeqAutoSwitch(enabled: Boolean): String {
+            AudioPathHelper.setAutoSwitchEnabled(this@MainActivity, enabled)
+            if (enabled) {
+                val activeKey = AudioPathHelper.deviceKey(AudioPathHelper.findActiveOutput(this@MainActivity))
+                if (AudioPathHelper.applyPresetForDevice(this@MainActivity, activeKey) != null) {
+                    withController { it.sendCustomCommand(SessionCommand(PlaybackService.CMD_APPLY_PEQ, Bundle.EMPTY), Bundle.EMPTY) }
+                }
+            }
+            return AudioPathHelper.getDeviceConfigJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun setPeqDeviceBinding(deviceKey: String, presetName: String): String {
+            val applied = AudioPathHelper.bindDevicePreset(this@MainActivity, deviceKey, presetName)
+            if (applied != null) {
+                withController { it.sendCustomCommand(SessionCommand(PlaybackService.CMD_APPLY_PEQ, Bundle.EMPTY), Bundle.EMPTY) }
+            }
+            return AudioPathHelper.getDeviceConfigJson(this@MainActivity)
         }
 
         @JavascriptInterface

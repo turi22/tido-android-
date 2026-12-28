@@ -3,6 +3,9 @@ package id.thuhri.tido
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import android.net.Uri
 import android.os.Bundle
@@ -13,6 +16,7 @@ import android.webkit.CookieManager
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.CommandButton
@@ -27,6 +31,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -83,6 +88,16 @@ class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var openedSessionId: Int = 0
     private lateinit var peqProcessor: ParametricEqProcessor
+    private var lastActiveDeviceKey: String = ""
+    private val deviceChangeRunnable = Runnable { handleAudioDeviceChanged() }
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) { scheduleDeviceCheck() }
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) { scheduleDeviceCheck() }
+    }
+    private fun scheduleDeviceCheck() {
+        mainHandler.removeCallbacks(deviceChangeRunnable)
+        mainHandler.postDelayed(deviceChangeRunnable, 350L)
+    }
     private var lastMpdPath: String? = null
     private var endedWakeLock: PowerManager.WakeLock? = null
     private var networkRetryCount: Int = 0
@@ -177,7 +192,11 @@ class PlaybackService : MediaSessionService() {
                 DebugLog.i(this@PlaybackService, "AUD", "fmt sr=${sr}Hz ch=$ch ${AudioPathHelper.encodingName(enc)} peq=${cfg.enabled} mixer=$status")
             }
         }
+        lastActiveDeviceKey = AudioPathHelper.deviceKey(AudioPathHelper.findActiveOutput(this))
+        val startupPreset = AudioPathHelper.applyPresetForDevice(this, lastActiveDeviceKey)
         peqProcessor.updateConfig(AudioPathHelper.loadPeq(this))
+        if (startupPreset != null) DebugLog.i(this, "AUD", "startup dev=$lastActiveDeviceKey preset=$startupPreset")
+        (getSystemService(Context.AUDIO_SERVICE) as AudioManager).registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
 
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
@@ -200,6 +219,15 @@ class PlaybackService : MediaSessionService() {
             .build()
 
         exoPlayer.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) {
+                DebugLog.i(this@PlaybackService, "DEC", "name=$decoderName")
+            }
+            override fun onAudioInputFormatChanged(eventTime: AnalyticsListener.EventTime, format: Format, decoderReuseEvaluation: DecoderReuseEvaluation?) {
+                DebugLog.i(this@PlaybackService, "DEC_IN", "mime=${format.sampleMimeType} sr=${format.sampleRate} ch=${format.channelCount} pcm=${format.pcmEncoding}")
+            }
+            override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+                DebugLog.i(this@PlaybackService, "TRK", "sr=${audioTrackConfig.sampleRate} enc=${AudioPathHelper.androidEncodingName(audioTrackConfig.encoding)} chCfg=${audioTrackConfig.channelConfig} buf=${audioTrackConfig.bufferSize}")
+            }
             override fun onAudioSessionIdChanged(
                 eventTime: AnalyticsListener.EventTime,
                 audioSessionId: Int
@@ -515,6 +543,24 @@ class PlaybackService : MediaSessionService() {
         openedSessionId = sessionId
     }
 
+    private fun handleAudioDeviceChanged() {
+        val active = AudioPathHelper.findActiveOutput(this)
+        val newKey = AudioPathHelper.deviceKey(active)
+        if (newKey == lastActiveDeviceKey) return
+        lastActiveDeviceKey = newKey
+        val label = AudioPathHelper.deviceLabel(active)
+        val appliedPreset = AudioPathHelper.applyPresetForDevice(this, newKey)
+        val cfg = AudioPathHelper.loadPeq(this)
+        if (::peqProcessor.isInitialized) peqProcessor.updateConfig(cfg)
+        val status = AudioPathHelper.applyUsbBitPerfect(this, cfg.bitPerfectUsb, Companion.lastSampleRate, Companion.lastEncoding)
+        Companion.lastMixerStatus = status
+        DebugLog.i(this, "AUD", "dev=$newKey ($label) auto=${appliedPreset ?: "-"} peq=${cfg.enabled} mixer=$status")
+        val info = org.json.JSONObject(AudioPathHelper.getAudioPathInfo(this))
+            .put("autoSwitched", appliedPreset != null)
+            .put("switchedPreset", appliedPreset ?: "")
+        emitEvent("peqchanged", info.toString())
+    }
+
     private fun applyPeqFromPrefs() {
         val cfg = AudioPathHelper.loadPeq(this)
         if (::peqProcessor.isInitialized) peqProcessor.updateConfig(cfg)
@@ -672,6 +718,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(deviceChangeRunnable)
+        try { (getSystemService(Context.AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(audioDeviceCallback) } catch (_: Exception) {}
         DebugLog.i(this, "SVC", "onDestroy tid=$activeTrackId retry=$networkRetryCount")
         mainHandler.removeCallbacks(progressRunnable)
         mainHandler.removeCallbacks(networkRetryRunnable)
