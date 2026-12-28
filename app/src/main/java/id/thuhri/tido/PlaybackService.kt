@@ -204,11 +204,85 @@ class PlaybackService : MediaSessionService() {
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean
             ): AudioSink {
-                return DefaultAudioSink.Builder(context)
+                val rawSink = DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .setAudioProcessors(arrayOf(peqProcessor))
                     .build()
+                return object : androidx.media3.exoplayer.audio.ForwardingAudioSink(rawSink) {
+                    private var pcmActive = false
+                    private var pendingOut: java.nio.ByteBuffer? = null
+
+                    override fun configure(
+                        inputFormat: androidx.media3.common.Format,
+                        specifiedBufferSize: Int,
+                        outputChannels: IntArray?
+                    ) {
+                        pendingOut = null
+                        val isPcm = inputFormat.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW &&
+                            inputFormat.channelCount > 0 && inputFormat.sampleRate > 0 &&
+                            (inputFormat.pcmEncoding == C.ENCODING_PCM_16BIT ||
+                                inputFormat.pcmEncoding == C.ENCODING_PCM_24BIT ||
+                                inputFormat.pcmEncoding == C.ENCODING_PCM_32BIT ||
+                                inputFormat.pcmEncoding == C.ENCODING_PCM_FLOAT)
+                        if (isPcm) {
+                            val outFmt = peqProcessor.configure(
+                                androidx.media3.common.audio.AudioProcessor.AudioFormat(
+                                    inputFormat.sampleRate,
+                                    inputFormat.channelCount,
+                                    inputFormat.pcmEncoding
+                                )
+                            )
+                            pcmActive = outFmt != androidx.media3.common.audio.AudioProcessor.AudioFormat.NOT_SET
+                            if (pcmActive) peqProcessor.flush()
+                        } else {
+                            pcmActive = false
+                            android.util.Log.d(
+                                "TIDO_SPEC",
+                                "sink.configure non-PCM mime=${inputFormat.sampleMimeType} sr=${inputFormat.sampleRate} ch=${inputFormat.channelCount} enc=${inputFormat.pcmEncoding}"
+                            )
+                        }
+                        super.configure(inputFormat, specifiedBufferSize, outputChannels)
+                    }
+
+                    override fun handleBuffer(
+                        buffer: java.nio.ByteBuffer,
+                        presentationTimeUs: Long,
+                        encodedAccessUnitCount: Int
+                    ): Boolean {
+                        if (!pcmActive) {
+                            return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+                        }
+                        val out = pendingOut ?: run {
+                            if (!buffer.hasRemaining()) return true
+                            val src = buffer.duplicate().order(buffer.order())
+                            peqProcessor.queueInput(src)
+                            val processed = peqProcessor.output
+                            if (!processed.hasRemaining()) {
+                                return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+                            }
+                            processed.also { pendingOut = it }
+                        }
+                        val consumed = super.handleBuffer(out, presentationTimeUs, encodedAccessUnitCount)
+                        if (consumed) {
+                            pendingOut = null
+                            buffer.position(buffer.limit())
+                        }
+                        return consumed
+                    }
+
+                    override fun flush() {
+                        pendingOut = null
+                        if (pcmActive) peqProcessor.flush()
+                        super.flush()
+                    }
+
+                    override fun reset() {
+                        pendingOut = null
+                        pcmActive = false
+                        peqProcessor.reset()
+                        super.reset()
+                    }
+                }
             }
         }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER).setEnableAudioFloatOutput(true)
 
