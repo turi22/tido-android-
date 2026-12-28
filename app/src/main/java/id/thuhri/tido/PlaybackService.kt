@@ -24,6 +24,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -231,42 +232,40 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                DebugLog.i(this@PlaybackService, "ERR", "code=${error.errorCodeName} msg=${error.message} cause=${formatCauseChain(error.cause)} ${netStatus()} tid=$activeTrackId pos=${exoPlayer.currentPosition} retry=$networkRetryCount")
+                val httpStatus = extractHttpStatus(error.cause)
+                val errPosMs = exoPlayer.currentPosition.takeIf { it > 0L } ?: positionMs.coerceAtLeast(0L)
+                val isExpiredHttp = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
+                    (httpStatus == 401 || httpStatus == 403 || httpStatus == 404 || httpStatus == 410)
+                val isMissingMpd = error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND && activeTrackId.isNotEmpty()
+                val needsRefresh = (isExpiredHttp || isMissingMpd) && hasSource && exoPlayer.playWhenReady
+                DebugLog.i(this@PlaybackService, "ERR", "code=${error.errorCodeName} http=$httpStatus refresh=$needsRefresh msg=${error.message} cause=${formatCauseChain(error.cause)} ${netStatus()} tid=$activeTrackId pos=$errPosMs retry=$networkRetryCount")
                 isPlayingState = false
                 mainHandler.removeCallbacks(progressRunnable)
-                if (pendingRetryTrackId.isNotEmpty() && pendingRetryTrackId != activeTrackId) {
-                    networkRetryCount = 0
-                }
+                if (pendingRetryTrackId.isNotEmpty() && pendingRetryTrackId != activeTrackId) networkRetryCount = 0
                 val isRetryableNetwork =
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
-                if (
-                    isRetryableNetwork &&
-                    hasSource &&
-                    exoPlayer.playWhenReady &&
-                    exoPlayer.mediaItemCount > 0 &&
-                    networkRetryCount < networkRetryBackoffMs.size
-                ) {
-                    pendingRetryPosMs = exoPlayer.currentPosition.takeIf { it > 0L } ?: positionMs.coerceAtLeast(0L)
-                    pendingRetryTrackId = activeTrackId
-                    val delayMs = networkRetryBackoffMs[networkRetryCount]
-                    networkRetryCount += 1
+                if (!needsRefresh && isRetryableNetwork && hasSource && exoPlayer.playWhenReady && exoPlayer.mediaItemCount > 0 && networkRetryCount < networkRetryBackoffMs.size) {
+                    pendingRetryPosMs = errPosMs; pendingRetryTrackId = activeTrackId
+                    val delayMs = networkRetryBackoffMs[networkRetryCount]; networkRetryCount += 1
                     keepAliveUntilMs = maxOf(keepAliveUntilMs, android.os.SystemClock.elapsedRealtime() + delayMs + 20_000L)
                     acquireEndedWakeLock()
                     mainHandler.removeCallbacks(networkRetryRunnable)
                     mainHandler.postDelayed(networkRetryRunnable, delayMs)
-                    emitEvent("waiting", buildStatePayload())
-                    return
+                    emitEvent("waiting", buildStatePayload()); return
                 }
                 networkRetryCount = 0
                 mainHandler.removeCallbacks(networkRetryRunnable)
-                val payload = JSONObject()
-                    .put("code", error.errorCode)
-                    .put("codeName", error.errorCodeName)
-                    .put("message", error.message ?: "ExoPlayer error")
-                    .toString()
-                emitEvent("error", payload)
+                if (needsRefresh && activeTrackId.isNotEmpty()) {
+                    keepAliveUntilMs = maxOf(keepAliveUntilMs, android.os.SystemClock.elapsedRealtime() + 25_000L)
+                    acquireEndedWakeLock()
+                }
+                val po = JSONObject().put("code", error.errorCode).put("codeName", error.errorCodeName)
+                    .put("message", error.message ?: "ExoPlayer error").put("trackId", activeTrackId)
+                    .put("positionMs", errPosMs).put("needsRefresh", needsRefresh)
+                if (httpStatus != null) po.put("httpStatus", httpStatus)
+                emitEvent("error", po.toString())
             }
         })
 
@@ -379,57 +378,42 @@ class PlaybackService : MediaSessionService() {
         updateLikeButton()
     }
 
-    private fun playDirectUrl(args: Bundle) {
-        val url = args.getString("url").orEmpty()
-        if (url.isBlank()) return
-        val metadata = buildMetadata(args)
-        val item = MediaItem.Builder()
-            .setMediaId(args.getString("trackId").orEmpty())
-            .setUri(url)
-            .setMediaMetadata(metadata)
-            .build()
-        val source = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
-        resetRetryState()
-        activeTrackId = args.getString("trackId").orEmpty()
-        hasSource = true
-        positionMs = 0L
-        durationMs = 0L
-        durationMs = 0L
-        exoPlayer.setMediaSource(source)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+    private fun extractHttpStatus(t: Throwable?): Int? {
+        var cur = t; var d = 0
+        while (cur != null && d < 6) {
+            if (cur is HttpDataSource.InvalidResponseCodeException) return cur.responseCode
+            cur = cur.cause; d += 1
+        }
+        return null
     }
-
+    private fun playDirectUrl(args: Bundle) {
+        val url = args.getString("url").orEmpty(); if (url.isBlank()) return
+        val startPosMs = args.getLong("startPosMs", 0L).coerceAtLeast(0L)
+        val tid = args.getString("trackId").orEmpty()
+        val item = MediaItem.Builder().setMediaId(tid).setUri(url).setMediaMetadata(buildMetadata(args)).build()
+        val source = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
+        resetRetryState(); activeTrackId = tid; hasSource = true; positionMs = startPosMs; durationMs = 0L
+        if (startPosMs > 0L) { DebugLog.i(this, "SVC", "playUrl tid=$tid start=$startPosMs"); exoPlayer.setMediaSource(source, startPosMs) }
+        else exoPlayer.setMediaSource(source)
+        exoPlayer.prepare(); exoPlayer.playWhenReady = true
+    }
     private fun playDashFile(args: Bundle) {
         val path = args.getString("mpdPath").orEmpty()
-        val file = File(path)
+        val startPosMs = args.getLong("startPosMs", 0L).coerceAtLeast(0L)
+        val tid = args.getString("trackId").orEmpty(); val file = File(path)
         if (path.isBlank() || !file.exists()) {
-            val payload = JSONObject()
-                .put("code", -1)
-                .put("codeName", "MPD_MISSING")
-                .put("message", "File manifest DASH tidak ditemukan")
-                .toString()
-            emitEvent("error", payload)
-            return
+            val po = JSONObject().put("code", -1).put("codeName", "MPD_MISSING")
+                .put("message", "File manifest DASH tidak ditemukan").put("trackId", tid)
+                .put("positionMs", startPosMs).put("needsRefresh", tid.isNotEmpty()).toString()
+            emitEvent("error", po); return
         }
-
-        val metadata = buildMetadata(args)
-        val item = MediaItem.Builder()
-            .setMediaId(args.getString("trackId").orEmpty())
-            .setUri(Uri.fromFile(file))
-            .setMimeType(MimeTypes.APPLICATION_MPD)
-            .setMediaMetadata(metadata)
-            .build()
+        val item = MediaItem.Builder().setMediaId(tid).setUri(Uri.fromFile(file))
+            .setMimeType(MimeTypes.APPLICATION_MPD).setMediaMetadata(buildMetadata(args)).build()
         val source = DashMediaSource.Factory(dataSourceFactory).createMediaSource(item)
-        resetRetryState()
-        activeTrackId = args.getString("trackId").orEmpty()
-        hasSource = true
-        positionMs = 0L
-        durationMs = 0L
-        durationMs = 0L
-        exoPlayer.setMediaSource(source)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        resetRetryState(); activeTrackId = tid; hasSource = true; positionMs = startPosMs; durationMs = 0L
+        if (startPosMs > 0L) { DebugLog.i(this, "SVC", "playDash tid=$tid start=$startPosMs"); exoPlayer.setMediaSource(source, startPosMs) }
+        else exoPlayer.setMediaSource(source)
+        exoPlayer.prepare(); exoPlayer.playWhenReady = true
 
         val oldPath = lastMpdPath
         lastMpdPath = path

@@ -600,6 +600,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun playUrlAt(url: String, title: String, artist: String, coverUrl: String, trackId: String, startPosMs: Long) {
+            val args = Bundle().apply {
+                putString("url", url); putString("title", title); putString("artist", artist)
+                putString("cover", coverUrl); putString("trackId", trackId)
+                putLong("startPosMs", startPosMs.coerceAtLeast(0L))
+            }
+            withController { it.sendCustomCommand(SessionCommand(PlaybackService.CMD_PLAY_URL, Bundle.EMPTY), args) }
+        }
+
+        @JavascriptInterface
+        fun playDashAt(mpdXml: String, title: String, artist: String, coverUrl: String, trackId: String, startPosMs: Long) {
+            val file = File(cacheDir, "tido_${System.currentTimeMillis()}.mpd")
+            file.writeText(mpdXml, Charsets.UTF_8)
+            cacheDir.listFiles { f -> f.name.startsWith("tido_") && f.name.endsWith(".mpd") }
+                ?.sortedByDescending { it.lastModified() }?.drop(2)
+                ?.forEach { try { it.delete() } catch (_: Exception) {} }
+            val args = Bundle().apply {
+                putString("mpdPath", file.absolutePath); putString("title", title); putString("artist", artist)
+                putString("cover", coverUrl); putString("trackId", trackId)
+                putLong("startPosMs", startPosMs.coerceAtLeast(0L))
+            }
+            withController { it.sendCustomCommand(SessionCommand(PlaybackService.CMD_PLAY_DASH, Bundle.EMPTY), args) }
+        }
+
+        @JavascriptInterface
         fun play() {
             withController { it.play() }
         }
