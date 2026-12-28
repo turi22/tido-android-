@@ -88,6 +88,7 @@ class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var openedSessionId: Int = 0
     private lateinit var peqProcessor: ParametricEqProcessor
+    private var aaudioSinkRef: AAudioMmapSink? = null
     private var lastActiveDeviceKey: String = ""
     private val deviceChangeRunnable = Runnable { handleAudioDeviceChanged() }
     private val audioDeviceCallback = object : AudioDeviceCallback() {
@@ -208,9 +209,21 @@ class PlaybackService : MediaSessionService() {
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .build()
+                val aaSink = AAudioMmapSink(context).also {
+                    it.setDesiredEnabled(AudioPathHelper.loadPeq(context).aaudioMmap)
+                    aaudioSinkRef = it
+                }
                 return object : androidx.media3.exoplayer.audio.ForwardingAudioSink(rawSink) {
                     private var pcmActive = false
                     private var pendingOut: java.nio.ByteBuffer? = null
+                    private var sinkListener: androidx.media3.exoplayer.audio.AudioSink.Listener? = null
+                    private var playing = false
+
+                    override fun setListener(listener: androidx.media3.exoplayer.audio.AudioSink.Listener) {
+                        sinkListener = listener
+                        aaSink.setListener(listener)
+                        super.setListener(listener)
+                    }
 
                     override fun configure(
                         inputFormat: androidx.media3.common.Format,
@@ -234,14 +247,37 @@ class PlaybackService : MediaSessionService() {
                             )
                             pcmActive = outFmt != androidx.media3.common.audio.AudioProcessor.AudioFormat.NOT_SET
                             if (pcmActive) peqProcessor.flush()
+                            aaSink.configure(inputFormat)
                         } else {
                             pcmActive = false
+                            aaSink.reset()
                             android.util.Log.d(
                                 "TIDO_SPEC",
                                 "sink.configure non-PCM mime=${inputFormat.sampleMimeType} sr=${inputFormat.sampleRate} ch=${inputFormat.channelCount} enc=${inputFormat.pcmEncoding}"
                             )
                         }
                         super.configure(inputFormat, specifiedBufferSize, outputChannels)
+                    }
+
+                    override fun play() {
+                        playing = true
+                        if (aaSink.isActive()) {
+                            aaSink.play()
+                            sinkListener?.onPositionAdvancing(System.currentTimeMillis())
+                        } else {
+                            super.play()
+                        }
+                    }
+
+                    override fun pause() {
+                        playing = false
+                        if (aaSink.isActive()) aaSink.pause()
+                        super.pause()
+                    }
+
+                    override fun handleDiscontinuity() {
+                        if (aaSink.isActive()) aaSink.handleDiscontinuity()
+                        super.handleDiscontinuity()
                     }
 
                     override fun handleBuffer(
@@ -258,11 +294,22 @@ class PlaybackService : MediaSessionService() {
                             peqProcessor.queueInput(src)
                             val processed = peqProcessor.output
                             if (!processed.hasRemaining()) {
-                                return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+                                return true
                             }
                             processed.also { pendingOut = it }
                         }
-                        val consumed = super.handleBuffer(out, presentationTimeUs, encodedAccessUnitCount)
+                        val sw = aaSink.syncMode(playing, presentationTimeUs)
+                        if (sw == AAudioMmapSink.SwitchEvent.TO_AAUDIO) {
+                            super.flush()
+                        } else if (sw == AAudioMmapSink.SwitchEvent.TO_DEFAULT) {
+                            super.flush()
+                            if (playing) super.play()
+                        }
+                        val consumed = if (aaSink.isActive()) {
+                            aaSink.handleBuffer(out, presentationTimeUs)
+                        } else {
+                            super.handleBuffer(out, presentationTimeUs, encodedAccessUnitCount)
+                        }
                         if (consumed) {
                             pendingOut = null
                             buffer.position(buffer.limit())
@@ -270,17 +317,50 @@ class PlaybackService : MediaSessionService() {
                         return consumed
                     }
 
+                    override fun playToEndOfStream() {
+                        if (aaSink.isActive()) aaSink.playToEndOfStream()
+                        else super.playToEndOfStream()
+                    }
+
+                    override fun isEnded(): Boolean =
+                        if (aaSink.isActive()) aaSink.isEnded() else super.isEnded()
+
+                    override fun hasPendingData(): Boolean =
+                        if (aaSink.isActive()) aaSink.hasPendingData() else super.hasPendingData()
+
+                    override fun getCurrentPositionUs(sourceEnded: Boolean): Long =
+                        if (aaSink.isActive()) aaSink.getCurrentPositionUs(sourceEnded)
+                        else super.getCurrentPositionUs(sourceEnded)
+
+                    override fun setPlaybackParameters(playbackParameters: androidx.media3.common.PlaybackParameters) {
+                        aaSink.setPlaybackParameters(playbackParameters)
+                        super.setPlaybackParameters(playbackParameters)
+                    }
+
+                    override fun setVolume(volume: Float) {
+                        aaSink.setVolume(volume)
+                        super.setVolume(volume)
+                    }
+
                     override fun flush() {
                         pendingOut = null
                         if (pcmActive) peqProcessor.flush()
+                        aaSink.flush()
                         super.flush()
                     }
 
                     override fun reset() {
                         pendingOut = null
                         pcmActive = false
+                        playing = false
                         peqProcessor.reset()
+                        aaSink.reset()
                         super.reset()
+                    }
+
+                    override fun release() {
+                        aaSink.reset()
+                        super.release()
                     }
                 }
             }
@@ -642,9 +722,10 @@ class PlaybackService : MediaSessionService() {
     private fun applyPeqFromPrefs() {
         val cfg = AudioPathHelper.loadPeq(this)
         if (::peqProcessor.isInitialized) peqProcessor.updateConfig(cfg)
+        aaudioSinkRef?.setDesiredEnabled(cfg.aaudioMmap)
         val status = AudioPathHelper.applyUsbBitPerfect(this, cfg.bitPerfectUsb, Companion.lastSampleRate, Companion.lastEncoding)
         Companion.lastMixerStatus = status
-        DebugLog.i(this, "AUD", "peq=${cfg.enabled} preamp=${cfg.preampDb} usbBP=${cfg.bitPerfectUsb} sr=${Companion.lastSampleRate} mixer=$status")
+        DebugLog.i(this, "AUD", "peq=${cfg.enabled} preamp=${cfg.preampDb} usbBP=${cfg.bitPerfectUsb} aaudio=${cfg.aaudioMmap} sr=${Companion.lastSampleRate} mixer=$status")
     }
 
     private fun closeAudioEffectSession(sessionId: Int) {
@@ -801,6 +882,7 @@ class PlaybackService : MediaSessionService() {
         DebugLog.i(this, "SVC", "onDestroy tid=$activeTrackId retry=$networkRetryCount")
         mainHandler.removeCallbacks(progressRunnable)
         mainHandler.removeCallbacks(networkRetryRunnable)
+        aaudioSinkRef?.reset()
         if (openedSessionId != 0) closeAudioEffectSession(openedSessionId)
         try {
             if (endedWakeLock?.isHeld == true) endedWakeLock?.release()

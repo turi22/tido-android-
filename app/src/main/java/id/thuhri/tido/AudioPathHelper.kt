@@ -93,7 +93,7 @@ object AudioPathHelper {
         }
         val obj = loadPresetsObj(ctx).optJSONObject(bound) ?: return null
         val presetCfg = PeqConfig.fromJson(obj.toString())
-        savePeq(ctx, presetCfg.copy(enabled = true, bitPerfectUsb = cur.bitPerfectUsb).toJson())
+        savePeq(ctx, presetCfg.copy(enabled = true, bitPerfectUsb = cur.bitPerfectUsb, aaudioMmap = cur.aaudioMmap).toJson())
         return bound
     }
 
@@ -127,8 +127,8 @@ object AudioPathHelper {
         else -> AudioFormat.ENCODING_INVALID
     }
 
-    private fun isUsbType(t: Int) = t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET
-    private fun isBtType(t: Int) = t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_HEARING_AID ||
+    fun isUsbType(t: Int) = t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET
+    fun isBtType(t: Int) = t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_HEARING_AID ||
         t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLE_SPEAKER || t == AudioDeviceInfo.TYPE_BLE_BROADCAST
     private fun isWiredType(t: Int) = t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
         t == AudioDeviceInfo.TYPE_LINE_ANALOG || t == AudioDeviceInfo.TYPE_LINE_DIGITAL
@@ -236,6 +236,13 @@ object AudioPathHelper {
             .put("deviceLabel", deviceLabel(active))
             .put("autoSwitch", isAutoSwitchEnabled(ctx))
             .put("boundPreset", getBoundPreset(ctx, key) ?: "")
+            .put("aaudioSupported", AAudioNative.isSupported())
+            .put("aaudioActive", AAudioMmapState.active)
+            .put("aaudioStatus", AAudioMmapState.status)
+            .put("aaudioSampleRate", AAudioMmapState.sampleRate)
+            .put("aaudioFormat", AAudioMmapState.formatLabel)
+            .put("aaudioMode", AAudioMmapState.modeLabel)
+            .put("aaudioXruns", AAudioMmapState.xruns)
             .put("sdkInt", Build.VERSION.SDK_INT).toString()
     }
 

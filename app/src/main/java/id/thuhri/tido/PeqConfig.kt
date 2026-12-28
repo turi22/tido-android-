@@ -16,6 +16,7 @@ data class PeqConfig(
     val preampDb: Double = 0.0,
     val limiter: Boolean = true,
     val bitPerfectUsb: Boolean = false,
+    val aaudioMmap: Boolean = false,
     val bands: List<PeqBand> = emptyList()
 ) {
     companion object {
@@ -26,6 +27,7 @@ data class PeqConfig(
             preampDb = 0.0,
             limiter = true,
             bitPerfectUsb = false,
+            aaudioMmap = false,
             bands = listOf(31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0)
                 .mapIndexed { i, f ->
                     val tp = if (i == 0) "LS" else if (i == 9) "HS" else "PK"
@@ -57,6 +59,7 @@ data class PeqConfig(
                     preampDb = o.optDouble("preampDb", 0.0).coerceIn(-24.0, 12.0),
                     limiter = o.optBoolean("limiter", true),
                     bitPerfectUsb = o.optBoolean("bitPerfectUsb", false),
+                    aaudioMmap = o.optBoolean("aaudioMmap", false),
                     bands = if (list.isEmpty()) defaultConfig().bands else list
                 )
             } catch (_: Exception) {
@@ -76,7 +79,7 @@ data class PeqConfig(
         }
         return JSONObject()
             .put("enabled", enabled).put("preampDb", preampDb)
-            .put("limiter", limiter).put("bitPerfectUsb", bitPerfectUsb)
+            .put("limiter", limiter).put("bitPerfectUsb", bitPerfectUsb).put("aaudioMmap", aaudioMmap)
             .put("bands", arr).toString()
     }
 }
