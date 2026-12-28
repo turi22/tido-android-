@@ -93,14 +93,38 @@ class ParametricEqProcessor(
         val rem = inputBuffer.remaining(); if (rem == 0) return
         syncIfNeeded()
         if (!activeEnabled || (preampLin == 1.0 && filters.isEmpty())) {
+            SpectrumTap.setSampleRate(curSr)
+            val bpsB = when (curEnc) { C.ENCODING_PCM_16BIT -> 2; C.ENCODING_PCM_24BIT -> 3; else -> 4 }
+            val frameBytesB = bpsB * curCh
+            val framesB = rem / frameBytesB
+            val dup = inputBuffer.duplicate()
+            for (fr in 0 until framesB) {
+                var monoSum = 0.0
+                for (ch in 0 until curCh) {
+                    monoSum += when (curEnc) {
+                        C.ENCODING_PCM_16BIT -> dup.short.toDouble() / 32768.0
+                        C.ENCODING_PCM_24BIT -> {
+                            val b0 = dup.get().toInt() and 0xFF
+                            val b1 = dup.get().toInt() and 0xFF
+                            val b2 = dup.get().toInt()
+                            ((b2 shl 16) or (b1 shl 8) or b0).toDouble() / 8388608.0
+                        }
+                        C.ENCODING_PCM_32BIT -> dup.int.toDouble() / 2147483648.0
+                        else -> dup.float.toDouble()
+                    }
+                }
+                SpectrumTap.pushMono(monoSum / curCh)
+            }
             val out = replaceOutputBuffer(rem); out.put(inputBuffer); out.flip(); return
         }
         val bps = when (curEnc) { C.ENCODING_PCM_16BIT -> 2; C.ENCODING_PCM_24BIT -> 3; else -> 4 }
+        SpectrumTap.setSampleRate(curSr)
         val frameBytes = bps * curCh; val frames = rem / frameBytes
         if (frames == 0) return
         val out = replaceOutputBuffer(frames * frameBytes)
         val fArr = filters; val s1 = z1; val s2 = z2; val fLen = fArr.size; val lim = activeLimiter; val pa = preampLin
         for (fr in 0 until frames) {
+            var monoSum = 0.0
             for (ch in 0 until curCh) {
                 var x = when (curEnc) {
                     C.ENCODING_PCM_16BIT -> inputBuffer.short.toDouble() / 32768.0
@@ -133,11 +157,128 @@ class ParametricEqProcessor(
                     C.ENCODING_PCM_32BIT -> out.putInt(round(x * 2147483647.0).toLong().coerceIn(-2147483648L, 2147483647L).toInt())
                     else -> out.putFloat(x.coerceIn(-1.0, 1.0).toFloat())
                 }
+                monoSum += x
             }
+            SpectrumTap.pushMono(monoSum / curCh)
         }
         out.flip()
     }
 
     override fun onFlush() { for (i in z1.indices) { z1[i].fill(0.0); z2[i].fill(0.0) } }
     override fun onReset() { z1 = emptyArray(); z2 = emptyArray(); curSr = 0; curCh = 0; curEnc = C.ENCODING_INVALID; appliedVersion = -1L }
+}
+
+object SpectrumTap {
+    const val BANDS = 32
+    const val FFT_SIZE = 512
+    @Volatile var latestBands: FloatArray = FloatArray(BANDS)
+    @Volatile var listener: ((FloatArray) -> Unit)? = null
+
+    private val ring = DoubleArray(FFT_SIZE)
+    private var ringPos = 0
+    private var lastEmitMs = 0L
+    private var sampleRate = 48000
+
+    private val re = DoubleArray(FFT_SIZE)
+    private val im = DoubleArray(FFT_SIZE)
+    private val window = DoubleArray(FFT_SIZE) { i ->
+        0.5 * (1.0 - kotlin.math.cos(2.0 * Math.PI * i / (FFT_SIZE - 1)))
+    }
+    private val smooth = FloatArray(BANDS)
+
+    fun setSampleRate(sr: Int) {
+        if (sr > 0) sampleRate = sr
+    }
+
+    fun pushMono(sample: Double) {
+        ring[ringPos] = sample
+        ringPos = (ringPos + 1) % FFT_SIZE
+        if (ringPos == 0) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - lastEmitMs >= 38L) { // ~25 FPS
+                lastEmitMs = now
+                computeAndEmit()
+            }
+        }
+    }
+
+    fun clear() {
+        smooth.fill(0f)
+        latestBands = FloatArray(BANDS)
+        listener?.invoke(latestBands)
+    }
+
+    private fun computeAndEmit() {
+        for (i in 0 until FFT_SIZE) {
+            re[i] = ring[(ringPos + i) % FFT_SIZE] * window[i]
+            im[i] = 0.0
+        }
+        var j = 0
+        for (i in 1 until FFT_SIZE) {
+            var bit = FFT_SIZE shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        var len = 2
+        while (len <= FFT_SIZE) {
+            val ang = -2.0 * Math.PI / len
+            val wlenR = kotlin.math.cos(ang)
+            val wlenI = kotlin.math.sin(ang)
+            var i = 0
+            while (i < FFT_SIZE) {
+                var wr = 1.0
+                var wi = 0.0
+                for (k in 0 until len / 2) {
+                    val ur = re[i + k]
+                    val ui = im[i + k]
+                    val vr = re[i + k + len / 2] * wr - im[i + k + len / 2] * wi
+                    val vi = re[i + k + len / 2] * wi + im[i + k + len / 2] * wr
+                    re[i + k] = ur + vr
+                    im[i + k] = ui + vi
+                    re[i + k + len / 2] = ur - vr
+                    im[i + k + len / 2] = ui - vi
+                    val nwr = wr * wlenR - wi * wlenI
+                    wi = wr * wlenI + wi * wlenR
+                    wr = nwr
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+
+        val half = FFT_SIZE / 2
+        val minF = 30.0
+        val maxF = minOf(24000.0, sampleRate / 2.0)
+        val logMin = kotlin.math.ln(minF)
+        val logMax = kotlin.math.ln(maxF)
+        val out = FloatArray(BANDS)
+
+        for (b in 0 until BANDS) {
+            val f0 = kotlin.math.exp(logMin + (logMax - logMin) * b / BANDS)
+            val f1 = kotlin.math.exp(logMin + (logMax - logMin) * (b + 1) / BANDS)
+            var k0 = (f0 * FFT_SIZE / sampleRate).toInt().coerceIn(1, half - 1)
+            var k1 = (f1 * FFT_SIZE / sampleRate).toInt().coerceIn(k0 + 1, half)
+            var sumSq = 0.0
+            var cnt = 0
+            for (k in k0 until k1) {
+                val mag = kotlin.math.sqrt(re[k] * re[k] + im[k] * im[k]) / (FFT_SIZE / 2.0)
+                sumSq += mag * mag
+                cnt++
+            }
+            val rms = if (cnt > 0) kotlin.math.sqrt(sumSq / cnt) else 0.0
+            val db = 20.0 * kotlin.math.log10(rms + 1e-6)
+            val norm = ((db + 60.0) / 57.0).coerceIn(0.0, 1.0).toFloat()
+            smooth[b] = if (norm > smooth[b]) norm else (smooth[b] * 0.78f + norm * 0.22f)
+            out[b] = smooth[b]
+        }
+        latestBands = out
+        listener?.invoke(out)
+    }
 }

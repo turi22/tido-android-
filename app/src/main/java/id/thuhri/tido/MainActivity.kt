@@ -124,6 +124,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        attachSpectrumListener()
         mainHandler.postDelayed({ if (!isFinishing && !isDestroyed) maybeRequestIgnoreBatteryOptimizations() }, 1_200L)
 
         credentialStore = CredentialStore(this)
@@ -943,6 +944,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun attachSpectrumListener() {
+        SpectrumTap.listener = { bands ->
+            runOnUiThread {
+                val sb = StringBuilder(bands.size * 6 + 32)
+                sb.append("window.onAudioSpectrum&&window.onAudioSpectrum([")
+                for (i in bands.indices) {
+                    if (i > 0) sb.append(',')
+                    sb.append(String.format(java.util.Locale.US, "%.3f", bands[i]))
+                }
+                sb.append("]);")
+                webView.evaluateJavascript(sb.toString(), null)
+            }
+        }
+    }
+
+    private fun detachSpectrumListener() {
+        SpectrumTap.listener = null
+    }
+
     override fun onPause() {
         DebugLog.i(this, "ACT", "onPause playing=${PlaybackService.isPlayingState} tid=${PlaybackService.activeTrackId}")
         flushCookies()
@@ -969,6 +989,7 @@ class MainActivity : AppCompatActivity() {
             webViewDestroyed = true
             webView.destroy()
         }
+        detachSpectrumListener()
         super.onDestroy()
     }
 }
