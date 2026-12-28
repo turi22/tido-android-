@@ -880,16 +880,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getAudioPathInfo(): String {
-            val usb = AudioPathHelper.findUsbOut(this@MainActivity)
-            return JSONObject()
-                .put("sampleRate", PlaybackService.lastSampleRate)
-                .put("channels", PlaybackService.lastChannels)
-                .put("encoding", AudioPathHelper.encodingName(PlaybackService.lastEncoding))
-                .put("mixerStatus", PlaybackService.lastMixerStatus)
-                .put("usbConnected", usb != null)
-                .put("usbName", usb?.productName?.toString() ?: "")
-                .put("sdkInt", android.os.Build.VERSION.SDK_INT)
-                .toString()
+            return AudioPathHelper.getAudioPathInfo(this@MainActivity)
         }
 
         @JavascriptInterface
