@@ -26,7 +26,10 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -44,6 +47,11 @@ class PlaybackService : MediaSessionService() {
 
     companion object {
         const val CMD_PLAY_URL = "id.thuhri.tido.PLAY_URL"
+        const val CMD_APPLY_PEQ = "id.thuhri.tido.APPLY_PEQ"
+        @Volatile var lastSampleRate: Int = 0
+        @Volatile var lastChannels: Int = 0
+        @Volatile var lastEncoding: Int = 0
+        @Volatile var lastMixerStatus: String = ""
         const val CMD_PLAY_DASH = "id.thuhri.tido.PLAY_DASH"
         const val CMD_STOP = "id.thuhri.tido.STOP"
         const val CMD_TOGGLE_LIKE = "id.thuhri.tido.TOGGLE_LIKE"
@@ -74,6 +82,7 @@ class PlaybackService : MediaSessionService() {
     private lateinit var dataSourceFactory: DefaultDataSource.Factory
     private var mediaSession: MediaSession? = null
     private var openedSessionId: Int = 0
+    private lateinit var peqProcessor: ParametricEqProcessor
     private var lastMpdPath: String? = null
     private var endedWakeLock: PowerManager.WakeLock? = null
     private var networkRetryCount: Int = 0
@@ -157,7 +166,34 @@ class PlaybackService : MediaSessionService() {
             .setUsage(C.USAGE_MEDIA)
             .build()
 
-        exoPlayer = ExoPlayer.Builder(this)
+        peqProcessor = ParametricEqProcessor { sr, ch, enc ->
+            Companion.lastSampleRate = sr
+            Companion.lastChannels = ch
+            Companion.lastEncoding = enc
+            mainHandler.post {
+                val cfg = AudioPathHelper.loadPeq(this@PlaybackService)
+                val status = AudioPathHelper.applyUsbBitPerfect(this@PlaybackService, cfg.bitPerfectUsb, sr, enc)
+                Companion.lastMixerStatus = status
+                DebugLog.i(this@PlaybackService, "AUD", "fmt sr=${sr}Hz ch=$ch ${AudioPathHelper.encodingName(enc)} peq=${cfg.enabled} mixer=$status")
+            }
+        }
+        peqProcessor.updateConfig(AudioPathHelper.loadPeq(this))
+
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(peqProcessor))
+                    .build()
+            }
+        }.setEnableAudioFloatOutput(false)
+
+        exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -369,6 +405,7 @@ class PlaybackService : MediaSessionService() {
                         }
                         CMD_TOGGLE_LIKE -> handleToggleLike()
                         CMD_SET_LIKED -> handleSetLiked(args)
+                        CMD_APPLY_PEQ -> applyPeqFromPrefs()
                     }
                     return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
@@ -476,6 +513,14 @@ class PlaybackService : MediaSessionService() {
         }
         sendBroadcast(intent)
         openedSessionId = sessionId
+    }
+
+    private fun applyPeqFromPrefs() {
+        val cfg = AudioPathHelper.loadPeq(this)
+        if (::peqProcessor.isInitialized) peqProcessor.updateConfig(cfg)
+        val status = AudioPathHelper.applyUsbBitPerfect(this, cfg.bitPerfectUsb, Companion.lastSampleRate, Companion.lastEncoding)
+        Companion.lastMixerStatus = status
+        DebugLog.i(this, "AUD", "peq=${cfg.enabled} preamp=${cfg.preampDb} usbBP=${cfg.bitPerfectUsb} sr=${Companion.lastSampleRate} mixer=$status")
     }
 
     private fun closeAudioEffectSession(sessionId: Int) {

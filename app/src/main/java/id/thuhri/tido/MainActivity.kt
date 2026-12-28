@@ -865,6 +865,34 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getPeqConfig(): String {
+            return AudioPathHelper.loadPeq(this@MainActivity).toJson()
+        }
+
+        @JavascriptInterface
+        fun setPeqConfig(json: String): String {
+            val saved = AudioPathHelper.savePeq(this@MainActivity, json)
+            withController {
+                it.sendCustomCommand(SessionCommand(PlaybackService.CMD_APPLY_PEQ, Bundle.EMPTY), Bundle.EMPTY)
+            }
+            return saved.toJson()
+        }
+
+        @JavascriptInterface
+        fun getAudioPathInfo(): String {
+            val usb = AudioPathHelper.findUsbOut(this@MainActivity)
+            return JSONObject()
+                .put("sampleRate", PlaybackService.lastSampleRate)
+                .put("channels", PlaybackService.lastChannels)
+                .put("encoding", AudioPathHelper.encodingName(PlaybackService.lastEncoding))
+                .put("mixerStatus", PlaybackService.lastMixerStatus)
+                .put("usbConnected", usb != null)
+                .put("usbName", usb?.productName?.toString() ?: "")
+                .put("sdkInt", android.os.Build.VERSION.SDK_INT)
+                .toString()
+        }
+
+        @JavascriptInterface
         fun getStateJson(): String {
             return JSONObject()
                 .put("playing", PlaybackService.isPlayingState)
