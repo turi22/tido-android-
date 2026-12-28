@@ -474,6 +474,7 @@ class PlaybackService : MediaSessionService() {
                         .add(SessionCommand(CMD_STOP, Bundle.EMPTY))
                         .add(SessionCommand(CMD_TOGGLE_LIKE, Bundle.EMPTY))
                         .add(SessionCommand(CMD_SET_LIKED, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_APPLY_PEQ, Bundle.EMPTY))
                         .build()
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                         .setAvailableSessionCommands(commands)
@@ -641,9 +642,6 @@ class PlaybackService : MediaSessionService() {
     private fun applyPeqFromPrefs() {
         val cfg = AudioPathHelper.loadPeq(this)
         if (::peqProcessor.isInitialized) peqProcessor.updateConfig(cfg)
-        if (::exoPlayer.isInitialized && exoPlayer.isPlaying) {
-            exoPlayer.seekTo(exoPlayer.currentPosition)
-        }
         val status = AudioPathHelper.applyUsbBitPerfect(this, cfg.bitPerfectUsb, Companion.lastSampleRate, Companion.lastEncoding)
         Companion.lastMixerStatus = status
         DebugLog.i(this, "AUD", "peq=${cfg.enabled} preamp=${cfg.preampDb} usbBP=${cfg.bitPerfectUsb} sr=${Companion.lastSampleRate} mixer=$status")
