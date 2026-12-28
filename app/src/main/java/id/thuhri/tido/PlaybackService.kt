@@ -210,7 +210,7 @@ class PlaybackService : MediaSessionService() {
                     .setAudioProcessors(arrayOf(peqProcessor))
                     .build()
             }
-        }.setEnableAudioFloatOutput(false)
+        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER).setEnableAudioFloatOutput(true)
 
         exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(audioAttributes, true)
