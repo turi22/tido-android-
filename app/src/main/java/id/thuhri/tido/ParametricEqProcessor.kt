@@ -63,7 +63,7 @@ class ParametricEqProcessor(
         }
         val oldLen = filters.size
         filters = built.toTypedArray()
-        if (oldLen != filters.size || (filters.isNotEmpty() && z1[0].size != curCh)) {
+        if (oldLen != filters.size || z1.size != filters.size || z2.size != filters.size || (filters.isNotEmpty() && (z1[0].size != curCh || z2[0].size != curCh))) {
             z1 = Array(filters.size) { DoubleArray(curCh) }
             z2 = Array(filters.size) { DoubleArray(curCh) }
         }
@@ -171,7 +171,7 @@ class ParametricEqProcessor(
     }
 
     override fun onFlush() { for (i in z1.indices) { z1[i].fill(0.0); z2[i].fill(0.0) } }
-    override fun onReset() { z1 = emptyArray(); z2 = emptyArray(); curSr = 0; curCh = 0; curEnc = C.ENCODING_INVALID; appliedVersion = -1L }
+    override fun onReset() { filters = emptyArray(); z1 = emptyArray(); z2 = emptyArray(); curSr = 0; curCh = 0; curEnc = C.ENCODING_INVALID; appliedVersion = -1L }
 }
 
 object SpectrumTap {
