@@ -190,10 +190,14 @@ object SpectrumTap {
         if (sr > 0) sampleRate = sr
     }
 
+    private var hopCount = 0
+
     fun pushMono(sample: Double) {
         ring[ringPos] = sample
         ringPos = (ringPos + 1) % FFT_SIZE
-        if (ringPos == 0) {
+        hopCount++
+        if (hopCount >= 512) {
+            hopCount = 0
             val now = android.os.SystemClock.uptimeMillis()
             if (now - lastEmitMs >= 38L) { // ~25 FPS
                 lastEmitMs = now

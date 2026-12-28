@@ -945,7 +945,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun attachSpectrumListener() {
+        android.util.Log.d("TIDO_SPEC", "attachSpectrumListener called")
+        var specCount = 0
         SpectrumTap.listener = { bands ->
+            if (specCount++ % 25 == 0) {
+                android.util.Log.d("TIDO_SPEC", "emit #$specCount b0=${bands.firstOrNull()} max=${bands.maxOrNull()}")
+            }
             runOnUiThread {
                 val sb = StringBuilder(bands.size * 6 + 32)
                 sb.append("window.onAudioSpectrum&&window.onAudioSpectrum([")
