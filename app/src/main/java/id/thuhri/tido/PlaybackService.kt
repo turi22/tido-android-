@@ -226,6 +226,9 @@ class PlaybackService : MediaSessionService() {
                 DebugLog.i(this@PlaybackService, "DEC_IN", "mime=${format.sampleMimeType} sr=${format.sampleRate} ch=${format.channelCount} pcm=${format.pcmEncoding}")
             }
             override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+                Companion.lastSampleRate = audioTrackConfig.sampleRate
+                Companion.lastEncoding = audioTrackConfig.encoding
+                Companion.lastChannels = if (audioTrackConfig.channelConfig == android.media.AudioFormat.CHANNEL_OUT_MONO) 1 else 2
                 DebugLog.i(this@PlaybackService, "TRK", "sr=${audioTrackConfig.sampleRate} enc=${AudioPathHelper.androidEncodingName(audioTrackConfig.encoding)} chCfg=${audioTrackConfig.channelConfig} buf=${audioTrackConfig.bufferSize}")
             }
             override fun onAudioSessionIdChanged(
