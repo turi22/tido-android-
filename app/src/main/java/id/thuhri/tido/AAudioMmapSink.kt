@@ -44,7 +44,10 @@ class AAudioMmapSink(private val context: Context) {
         if (desiredEnabled != enable) {
             desiredEnabled = enable
             failedForRoute = false
-            if (!enable) AAudioMmapState.status = ""
+            if (!enable) {
+                closeStream()
+                AAudioMmapState.status = ""
+            }
         }
     }
 

@@ -393,10 +393,10 @@ Java_id_thuhri_tido_AAudioNative_nativeOpen(JNIEnv*, jclass, jint inSampleRate, 
     const int32_t reqCh = (inChannels == 1) ? 2 : std::min<int32_t>(inChannels, 2);
     struct Attempt { int32_t rate; int32_t fmt; int32_t sharing; bool needExcl; };
     const Attempt attempts[] = {
-        { inSampleRate, kFmtUnspecified, kSharingExclusive, true },
-        { 0, kFmtUnspecified, kSharingExclusive, true },
+        { 48000, kFmtPcmI16, kSharingExclusive, true },
         { 0, kFmtPcmI16, kSharingExclusive, true },
-        { inSampleRate, kFmtUnspecified, kSharingShared, false },
+        { 0, kFmtUnspecified, kSharingExclusive, true },
+        { 48000, kFmtPcmI16, kSharingShared, false },
         { 0, kFmtUnspecified, kSharingShared, false },
     };
 
@@ -408,6 +408,10 @@ Java_id_thuhri_tido_AAudioNative_nativeOpen(JNIEnv*, jclass, jint inSampleRate, 
         const int32_t gotShare = gApi.getSharingMode(cand);
         const int32_t gotPerf = gApi.getPerfMode(cand);
         if (a.needExcl && (gotShare != kSharingExclusive || gotPerf != kPerfLowLatency)) {
+            gApi.closeStream(cand);
+            continue;
+        }
+        if (a.sharing == kSharingShared && gotPerf != kPerfLowLatency && a.rate == 48000) {
             gApi.closeStream(cand);
             continue;
         }
