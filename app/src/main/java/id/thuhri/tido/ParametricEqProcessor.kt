@@ -42,10 +42,6 @@ class ParametricEqProcessor(
         curSr = fmt.sampleRate; curCh = fmt.channelCount; curEnc = fmt.encoding
         appliedVersion = -1L
         syncIfNeeded()
-        if (!loggedQueueInput) {
-            loggedQueueInput = true
-            android.util.Log.d("TIDO_SPEC", "queueInput FIRST HIT rem=$rem sr=$curSr ch=$curCh enc=$curEnc")
-        }
         android.util.Log.d("TIDO_SPEC", "onConfigure sr=$curSr ch=$curCh enc=$curEnc")
         onFormatChanged?.invoke(curSr, curCh, curEnc)
         return fmt
@@ -98,6 +94,10 @@ class ParametricEqProcessor(
     override fun queueInput(inputBuffer: ByteBuffer) {
         val rem = inputBuffer.remaining(); if (rem == 0) return
         syncIfNeeded()
+        if (!loggedQueueInput) {
+            loggedQueueInput = true
+            android.util.Log.d("TIDO_SPEC", "queueInput FIRST HIT rem=$rem sr=$curSr ch=$curCh enc=$curEnc")
+        }
         if (!activeEnabled || (preampLin == 1.0 && filters.isEmpty())) {
             SpectrumTap.setSampleRate(curSr)
             val bpsB = when (curEnc) { C.ENCODING_PCM_16BIT -> 2; C.ENCODING_PCM_24BIT -> 3; else -> 4 }
