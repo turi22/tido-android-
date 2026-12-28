@@ -176,7 +176,7 @@ class ParametricEqProcessor(
 
 object SpectrumTap {
     const val BANDS = 32
-    const val FFT_SIZE = 512
+    const val FFT_SIZE = 2048
     @Volatile var latestBands: FloatArray = FloatArray(BANDS)
     @Volatile var listener: ((FloatArray) -> Unit)? = null
 
@@ -264,27 +264,42 @@ object SpectrumTap {
         }
 
         val half = FFT_SIZE / 2
-        val minF = 30.0
-        val maxF = minOf(24000.0, sampleRate / 2.0)
+        val minF = 40.0
+        val maxF = minOf(16000.0, sampleRate / 2.0)
         val logMin = kotlin.math.ln(minF)
         val logMax = kotlin.math.ln(maxF)
         val out = FloatArray(BANDS)
+        val invHalf = 2.0 / FFT_SIZE
 
         for (b in 0 until BANDS) {
             val f0 = kotlin.math.exp(logMin + (logMax - logMin) * b / BANDS)
             val f1 = kotlin.math.exp(logMin + (logMax - logMin) * (b + 1) / BANDS)
-            var k0 = (f0 * FFT_SIZE / sampleRate).toInt().coerceIn(1, half - 1)
-            var k1 = (f1 * FFT_SIZE / sampleRate).toInt().coerceIn(k0 + 1, half)
-            var sumSq = 0.0
-            var cnt = 0
-            for (k in k0 until k1) {
-                val mag = kotlin.math.sqrt(re[k] * re[k] + im[k] * im[k]) / (FFT_SIZE / 2.0)
-                sumSq += mag * mag
-                cnt++
+            val fk0 = (f0 * FFT_SIZE / sampleRate).coerceIn(1.0, (half - 1).toDouble())
+            val fk1 = (f1 * FFT_SIZE / sampleRate).coerceIn(fk0, half.toDouble())
+            val energy: Double
+            if (fk1 - fk0 <= 1.0) {
+                val fkc = kotlin.math.sqrt(fk0 * fk1).coerceIn(1.0, (half - 1).toDouble())
+                val idx = fkc.toInt().coerceIn(1, half - 2)
+                val frac = fkc - idx
+                val m0 = kotlin.math.sqrt(re[idx] * re[idx] + im[idx] * im[idx]) * invHalf
+                val m1 = kotlin.math.sqrt(re[idx + 1] * re[idx + 1] + im[idx + 1] * im[idx + 1]) * invHalf
+                energy = m0 * (1.0 - frac) + m1 * frac
+            } else {
+                val kStart = kotlin.math.floor(fk0).toInt().coerceIn(1, half - 1)
+                val kEnd = kotlin.math.ceil(fk1).toInt().coerceIn(kStart + 1, half)
+                var sumSq = 0.0
+                for (k in kStart until kEnd) {
+                    val ov = minOf(k + 1.0, fk1) - maxOf(k.toDouble(), fk0)
+                    if (ov > 0.0) {
+                        val mag = kotlin.math.sqrt(re[k] * re[k] + im[k] * im[k]) * invHalf
+                        sumSq += mag * mag * ov
+                    }
+                }
+                energy = kotlin.math.sqrt(sumSq)
             }
-            val rms = if (cnt > 0) kotlin.math.sqrt(sumSq / cnt) else 0.0
-            val db = 20.0 * kotlin.math.log10(rms + 1e-6)
-            val norm = ((db + 60.0) / 57.0).coerceIn(0.0, 1.0).toFloat()
+            val tiltDb = (b.toDouble() / (BANDS - 1)) * 6.0 - 2.0
+            val db = 20.0 * kotlin.math.log10(energy + 1e-6) + tiltDb
+            val norm = ((db + 58.0) / 54.0).coerceIn(0.0, 1.0).toFloat()
             smooth[b] = if (norm > smooth[b]) norm else (smooth[b] * 0.78f + norm * 0.22f)
             out[b] = smooth[b]
         }
