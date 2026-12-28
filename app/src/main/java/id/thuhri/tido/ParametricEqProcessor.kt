@@ -28,6 +28,7 @@ class ParametricEqProcessor(
     private var curSr = 0
     private var curCh = 0
     private var curEnc = C.ENCODING_INVALID
+    private var loggedQueueInput = false
 
     fun updateConfig(cfg: PeqConfig) {
         pendingCfg = cfg
@@ -41,6 +42,11 @@ class ParametricEqProcessor(
         curSr = fmt.sampleRate; curCh = fmt.channelCount; curEnc = fmt.encoding
         appliedVersion = -1L
         syncIfNeeded()
+        if (!loggedQueueInput) {
+            loggedQueueInput = true
+            android.util.Log.d("TIDO_SPEC", "queueInput FIRST HIT rem=$rem sr=$curSr ch=$curCh enc=$curEnc")
+        }
+        android.util.Log.d("TIDO_SPEC", "onConfigure sr=$curSr ch=$curCh enc=$curEnc")
         onFormatChanged?.invoke(curSr, curCh, curEnc)
         return fmt
     }
@@ -97,7 +103,7 @@ class ParametricEqProcessor(
             val bpsB = when (curEnc) { C.ENCODING_PCM_16BIT -> 2; C.ENCODING_PCM_24BIT -> 3; else -> 4 }
             val frameBytesB = bpsB * curCh
             val framesB = rem / frameBytesB
-            val dup = inputBuffer.duplicate()
+            val dup = inputBuffer.duplicate().order(inputBuffer.order())
             for (fr in 0 until framesB) {
                 var monoSum = 0.0
                 for (ch in 0 until curCh) {
