@@ -963,6 +963,11 @@ class MainActivity : AppCompatActivity() {
         SpectrumTap.listener = null
     }
 
+    override fun onResume() {
+        super.onResume()
+        attachSpectrumListener()
+    }
+
     override fun onPause() {
         DebugLog.i(this, "ACT", "onPause playing=${PlaybackService.isPlayingState} tid=${PlaybackService.activeTrackId}")
         flushCookies()
