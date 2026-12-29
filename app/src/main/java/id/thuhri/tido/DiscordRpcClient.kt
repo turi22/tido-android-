@@ -234,7 +234,8 @@ object DiscordRpcClient {
             .putString("btn2Url", j.optString("btn2Url", old.btn2Url).trim())
             .apply()
 
-        val credChanged = newToken != old.token || newAppId != old.applicationId
+        val tokenChanged = newToken != old.token
+        val credChanged = tokenChanged || newAppId != old.applicationId
         if (credChanged) {
             synchronized(cacheLock) {
                 coverCache.clear()
@@ -247,7 +248,7 @@ object DiscordRpcClient {
 
         if (!newEnabled || newToken.isBlank()) {
             disconnect(disableInConfig = false, reason = if (newToken.isBlank()) "token kosong" else "nonaktif")
-        } else if (credChanged || connState != "connected") {
+        } else if (tokenChanged || connState != "connected") {
             stoppedByFatalClose = false
             reconnectNow()
         } else {
@@ -917,9 +918,12 @@ object DiscordRpcClient {
                 connectTimeout = 5000
                 readTimeout = 7000
                 doOutput = true
-                setRequestProperty("Authorization", cfg.token)
+                setRequestProperty("Authorization", cfg.token.trim())
                 setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36")
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Origin", "https://discord.com")
+                setRequestProperty("Referer", "https://discord.com/channels/@me")
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
             }
             val body = JSONObject().put("urls", JSONArray().put(url)).toString().toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(body) }
@@ -946,7 +950,7 @@ object DiscordRpcClient {
             } else {
                 val err = try { conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty() } catch (_: Exception) { "" }
                 synchronized(cacheLock) { coverFailAt[url] = SystemClock.elapsedRealtime() }
-                val shortErr = err.replace(Regex("\\s+"), " ").trim().take(40)
+                val shortErr = err.replace(Regex("\\s+"), " ").trim().take(90)
                 lastCoverStatus = "HTTP $code ($host) $shortErr".trim()
                 log("ext-assets HTTP $code url=$url ${err.take(120)}")
                 ""
