@@ -327,7 +327,7 @@ object DiscordRpcClient {
                 title = title.ifBlank { em?.title.orEmpty() },
                 artist = artist.ifBlank { em?.artist.orEmpty() },
                 album = album.ifBlank { em?.album.orEmpty() },
-                coverUrl = coverUrl.ifBlank { em?.coverUrl.orEmpty() },
+                coverUrl = unwrapCoverUrl(em?.coverUrl.orEmpty()).ifBlank { unwrapCoverUrl(coverUrl) },
                 qualityLabel = em?.qualityLabel.orEmpty(),
                 isPlaying = false,
                 positionMs = positionMs.coerceAtLeast(0L),
@@ -398,7 +398,7 @@ object DiscordRpcClient {
                 title = title.trim(),
                 artist = artist.trim(),
                 album = album.trim(),
-                coverUrl = coverUrl.trim(),
+                coverUrl = unwrapCoverUrl(coverUrl),
                 qualityLabel = qualityLabel.trim(),
                 durationMs = durationMs.coerceAtLeast(0L)
             )
@@ -881,16 +881,18 @@ object DiscordRpcClient {
     }
 
     private fun resolveExternalAsset(cfg: Config, coverUrl: String): String {
-        val raw = coverUrl.trim()
+        val raw = unwrapCoverUrl(coverUrl)
         if (raw.startsWith("mp:")) {
             lastCoverStatus = "ok (mp)"
             return raw
         }
         val url = cleanHttpUrl(raw)
         if (url.isEmpty()) {
-            lastCoverStatus = "skip: cover kosong"
+            val note = if (coverUrl.contains("/static/")) "ikon fallback" else "cover kosong"
+            lastCoverStatus = "skip: $note"
             return ""
         }
+        val host = try { URL(url).host.orEmpty() } catch (_: Exception) { "" }
         val appId = cfg.applicationId.trim()
         if (appId.isEmpty() || !appId.all { it.isDigit() }) {
             lastCoverStatus = "skip: App ID kosong/bukan angka"
@@ -937,15 +939,16 @@ object DiscordRpcClient {
                     mp
                 } else {
                     synchronized(cacheLock) { coverFailAt[url] = SystemClock.elapsedRealtime() }
-                    lastCoverStatus = "HTTP $code (kosong)"
-                    log("ext-assets HTTP $code empty path")
+                    lastCoverStatus = "HTTP $code kosong ($host)"
+                    log("ext-assets HTTP $code empty path url=$url")
                     ""
                 }
             } else {
                 val err = try { conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty() } catch (_: Exception) { "" }
                 synchronized(cacheLock) { coverFailAt[url] = SystemClock.elapsedRealtime() }
-                lastCoverStatus = "HTTP $code"
-                log("ext-assets HTTP $code ${err.take(120)}")
+                val shortErr = err.replace(Regex("\\s+"), " ").trim().take(40)
+                lastCoverStatus = "HTTP $code ($host) $shortErr".trim()
+                log("ext-assets HTTP $code url=$url ${err.take(120)}")
                 ""
             }
         } catch (e: Exception) {
@@ -960,25 +963,30 @@ object DiscordRpcClient {
     }
 
     private fun formatQualityText(snap: TrackSnapshot): String {
-        val parts = ArrayList<String>(3)
         val lbl = snap.qualityLabel.replace("•", "·").trim()
+        if (lbl.isNotEmpty()) {
+            val lowerLbl = lbl.lowercase(Locale.US)
+            if (lowerLbl.contains("-bit") || lowerLbl.contains("kbps") || lowerLbl.contains("khz")) {
+                return lbl
+            }
+        }
+        val parts = ArrayList<String>(3)
         if (lbl.isNotEmpty()) parts.add(lbl)
         val lowerLbl = lbl.lowercase(Locale.US)
         val encTxt = when (snap.encoding) {
             2 -> "16-bit"
             21 -> "24-bit"
             22 -> "32-bit"
-            4 -> "32-bit float"
             else -> ""
         }
-        if (encTxt.isNotEmpty() && !lowerLbl.contains(encTxt.take(6))) parts.add(encTxt)
-        if (snap.sampleRate > 0) {
+        if (encTxt.isNotEmpty() && !lowerLbl.contains("-bit")) parts.add(encTxt)
+        if (snap.sampleRate > 0 && !lowerLbl.contains("khz")) {
             val srTxt = if (snap.sampleRate % 1000 == 0) {
                 "${snap.sampleRate / 1000} kHz"
             } else {
                 String.format(Locale.US, "%.1f kHz", snap.sampleRate / 1000.0)
             }
-            if (!lowerLbl.contains("khz")) parts.add(srTxt)
+            parts.add(srTxt)
         }
         return parts.joinToString(" · ")
     }
@@ -1008,6 +1016,29 @@ object DiscordRpcClient {
     private fun cleanHttpUrl(raw: String): String {
         val u = raw.trim()
         return if (u.startsWith("https://") || u.startsWith("http://")) u else ""
+    }
+
+    private fun unwrapCoverUrl(raw: String): String {
+        val u = raw.trim()
+        if (u.isEmpty()) return ""
+        if (u.startsWith("mp:")) return u
+        return try {
+            val parsed = android.net.Uri.parse(u)
+            val path = parsed.path.orEmpty()
+            if (path == "/api/web/cover") {
+                val inner = parsed.getQueryParameter("url").orEmpty().trim()
+                return cleanHttpUrl(inner)
+            }
+            if (path.endsWith("/static/ikon.png") ||
+                path.endsWith("/static/icon-192.png") ||
+                path.endsWith("/static/icon-512.png")
+            ) {
+                return ""
+            }
+            cleanHttpUrl(u)
+        } catch (_: Exception) {
+            cleanHttpUrl(u)
+        }
     }
 
     private fun scheduleReconnect(fromGen: Int, customDelayMs: Long) {
