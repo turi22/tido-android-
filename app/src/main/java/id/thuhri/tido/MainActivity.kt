@@ -56,6 +56,19 @@ class MainActivity : AppCompatActivity() {
     private var webViewDestroyed: Boolean = false
     @Volatile private var pendingLogin: PendingLogin? = null
 
+    private val discordLoginLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            try {
+                webView.evaluateJavascript(
+                    "if(typeof window.__tidoOnDiscordLogin==='function')window.__tidoOnDiscordLogin();",
+                    null
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
     private val ytImportLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -956,6 +969,14 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getDiscordRpcStatus(): String {
             return DiscordRpcClient.getStatusJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun openDiscordLogin() {
+            runOnUiThread {
+                val intent = Intent(this@MainActivity, DiscordLoginActivity::class.java)
+                discordLoginLauncher.launch(intent)
+            }
         }
 
         @JavascriptInterface
