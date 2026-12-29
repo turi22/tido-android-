@@ -942,6 +942,48 @@ class MainActivity : AppCompatActivity() {
                 ytImportLauncher.launch(intent)
             }
         }
+
+        @JavascriptInterface
+        fun getDiscordRpcConfig(): String {
+            return DiscordRpcClient.getConfigJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun setDiscordRpcConfig(json: String): String {
+            return DiscordRpcClient.saveConfigJson(this@MainActivity, json)
+        }
+
+        @JavascriptInterface
+        fun getDiscordRpcStatus(): String {
+            return DiscordRpcClient.getStatusJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun reconnectDiscordRpc(): String {
+            DiscordRpcClient.reconnectNow()
+            return DiscordRpcClient.getStatusJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun disconnectDiscordRpc(disable: Boolean): String {
+            DiscordRpcClient.disconnect(disable, "ui")
+            return DiscordRpcClient.getConfigJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun updateDiscordRpcMeta(
+            trackId: String,
+            title: String,
+            artist: String,
+            album: String,
+            coverUrl: String,
+            qualityLabel: String,
+            durationMs: Long
+        ) {
+            DiscordRpcClient.enrichTrackMeta(
+                this@MainActivity, trackId, title, artist, album, coverUrl, qualityLabel, durationMs
+            )
+        }
     }
 
     private fun attachSpectrumListener() {

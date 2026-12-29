@@ -148,6 +148,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        DiscordRpcClient.init(this)
         setMediaNotificationProvider(
             DefaultMediaNotificationProvider.Builder(this)
                 .build()
@@ -409,6 +410,12 @@ class PlaybackService : MediaSessionService() {
                         DebugLog.i(this@PlaybackService, "EXO", "READY tid=$activeTrackId pos=$positionMs dur=$durationMs pwr=${exoPlayer.playWhenReady}")
                         emitEvent("loadedmetadata", buildStatePayload())
                         emitEvent("canplay", buildStatePayload())
+                        if (exoPlayer.isPlaying) {
+                            DiscordRpcClient.updatePlayState(
+                                this@PlaybackService, true, positionMs, durationMs,
+                                Companion.lastSampleRate, Companion.lastEncoding
+                            )
+                        }
                     }
                     Player.STATE_ENDED -> {
                         DebugLog.i(this@PlaybackService, "EXO", "ENDED tid=$activeTrackId pos=$positionMs dur=$durationMs")
@@ -418,6 +425,10 @@ class PlaybackService : MediaSessionService() {
                         if (durationMs > 0L) positionMs = durationMs
                         emitEvent("timeupdate", buildStatePayload())
                         emitEvent("ended", buildStatePayload())
+                        DiscordRpcClient.updatePlayState(
+                            this@PlaybackService, false, positionMs, durationMs,
+                            Companion.lastSampleRate, Companion.lastEncoding
+                        )
                     }
                     Player.STATE_IDLE -> Unit
                 }
@@ -438,6 +449,10 @@ class PlaybackService : MediaSessionService() {
                         if (openedSessionId != sid) openAudioEffectSession(sid)
                     }
                     emitEvent("play", buildStatePayload())
+                    DiscordRpcClient.updatePlayState(
+                        this@PlaybackService, true, positionMs, durationMs,
+                        Companion.lastSampleRate, Companion.lastEncoding
+                    )
                     mainHandler.removeCallbacks(progressRunnable)
                     mainHandler.post(progressRunnable)
                 } else {
@@ -449,8 +464,30 @@ class PlaybackService : MediaSessionService() {
                         releaseEndedWakeLock()
                     }
                     emitEvent("pause", buildStatePayload())
+                    DiscordRpcClient.updatePlayState(
+                        this@PlaybackService, false, positionMs, durationMs,
+                        Companion.lastSampleRate, Companion.lastEncoding
+                    )
                 }
             }
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+                ) {
+                    syncMetrics()
+                    DiscordRpcClient.onSeekOrPositionJump(
+                        this@PlaybackService,
+                        newPosition.positionMs.coerceAtLeast(0L),
+                        durationMs,
+                        exoPlayer.isPlaying
+                    )
+                }
+            }
+
 
             override fun onPlayerError(error: PlaybackException) {
                 val httpStatus = extractHttpStatus(error.cause)
@@ -616,6 +653,18 @@ class PlaybackService : MediaSessionService() {
         val item = MediaItem.Builder().setMediaId(tid).setUri(url).setMediaMetadata(buildMetadata(args)).build()
         val source = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
         resetRetryState(); activeTrackId = tid; hasSource = true; positionMs = startPosMs; durationMs = 0L
+        DiscordRpcClient.updateTrackStart(
+            this,
+            tid,
+            args.getString("title").orEmpty(),
+            args.getString("artist").orEmpty(),
+            args.getString("album").orEmpty(),
+            args.getString("cover").orEmpty(),
+            startPosMs,
+            0L,
+            Companion.lastSampleRate,
+            Companion.lastEncoding
+        )
         if (startPosMs > 0L) { DebugLog.i(this, "SVC", "playUrl tid=$tid start=$startPosMs"); exoPlayer.setMediaSource(source, startPosMs) }
         else exoPlayer.setMediaSource(source)
         exoPlayer.prepare(); exoPlayer.playWhenReady = true
@@ -634,6 +683,18 @@ class PlaybackService : MediaSessionService() {
             .setMimeType(MimeTypes.APPLICATION_MPD).setMediaMetadata(buildMetadata(args)).build()
         val source = DashMediaSource.Factory(dataSourceFactory).createMediaSource(item)
         resetRetryState(); activeTrackId = tid; hasSource = true; positionMs = startPosMs; durationMs = 0L
+        DiscordRpcClient.updateTrackStart(
+            this,
+            tid,
+            args.getString("title").orEmpty(),
+            args.getString("artist").orEmpty(),
+            args.getString("album").orEmpty(),
+            args.getString("cover").orEmpty(),
+            startPosMs,
+            0L,
+            Companion.lastSampleRate,
+            Companion.lastEncoding
+        )
         if (startPosMs > 0L) { DebugLog.i(this, "SVC", "playDash tid=$tid start=$startPosMs"); exoPlayer.setMediaSource(source, startPosMs) }
         else exoPlayer.setMediaSource(source)
         exoPlayer.prepare(); exoPlayer.playWhenReady = true
@@ -658,6 +719,7 @@ class PlaybackService : MediaSessionService() {
         positionMs = 0L
         durationMs = 0L
         activeTrackId = ""
+        DiscordRpcClient.clearPlayback(this)
     }
 
     private fun buildMetadata(args: Bundle): MediaMetadata {
@@ -880,6 +942,7 @@ class PlaybackService : MediaSessionService() {
         mainHandler.removeCallbacks(deviceChangeRunnable)
         try { (getSystemService(Context.AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(audioDeviceCallback) } catch (_: Exception) {}
         DebugLog.i(this, "SVC", "onDestroy tid=$activeTrackId retry=$networkRetryCount")
+        DiscordRpcClient.onServiceDestroyed()
         mainHandler.removeCallbacks(progressRunnable)
         mainHandler.removeCallbacks(networkRetryRunnable)
         aaudioSinkRef?.reset()
