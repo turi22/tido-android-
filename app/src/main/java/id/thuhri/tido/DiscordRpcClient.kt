@@ -912,26 +912,20 @@ object DiscordRpcClient {
 
         var conn: HttpURLConnection? = null
         return try {
-            val endpoint = URL("https://discord.com/api/v9/applications/$appId/external-assets")
+            val baseUrl = cleanHttpUrl(cfg.baseUrl).trimEnd('/').ifBlank { DEFAULT_BASE_URL }
+            val enc = java.net.URLEncoder.encode(url, "UTF-8")
+            val endpoint = URL("$baseUrl/api/web/drpc_asset?url=$enc")
             conn = (endpoint.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
+                requestMethod = "GET"
                 connectTimeout = 5000
-                readTimeout = 7000
-                doOutput = true
-                setRequestProperty("Authorization", cfg.token.trim())
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("Accept", "*/*")
-                setRequestProperty("Origin", "https://discord.com")
-                setRequestProperty("Referer", "https://discord.com/channels/@me")
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
+                readTimeout = 10000
+                setRequestProperty("Accept", "application/json")
             }
-            val body = JSONObject().put("urls", JSONArray().put(url)).toString().toByteArray(Charsets.UTF_8)
-            conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
             if (code in 200..299) {
                 val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                val arr = JSONArray(resp)
-                val ext = if (arr.length() > 0) arr.getJSONObject(0).optString("external_asset_path").orEmpty() else ""
+                val obj = JSONObject(resp)
+                val ext = obj.optString("external_asset_path").orEmpty()
                 if (ext.isNotBlank()) {
                     val mp = if (ext.startsWith("mp:")) ext else "mp:$ext"
                     synchronized(cacheLock) {
